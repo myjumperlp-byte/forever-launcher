@@ -33,6 +33,8 @@ pub use system::admin_setup;
 struct AppState {
     settings: Mutex<Settings>,
     playing: AtomicBool,
+    /// This start crossed a login epoch: the password is asked for once (cleared by a successful login).
+    forced_login: AtomicBool,
 }
 
 #[derive(Serialize)]
@@ -40,6 +42,10 @@ struct AppState {
 struct Snapshot {
     settings: Settings,
     email: Option<String>,
+    /// Address of the session a new login epoch dropped: prefills the login form.
+    prefill_email: Option<String>,
+    /// Why the password is asked for again, until the first login since the new epoch happened.
+    login_notice: Option<String>,
     platform: &'static str,
     version: &'static str,
     locales: &'static [&'static str],
@@ -91,11 +97,14 @@ fn runners() -> Vec<(String, String)> {
 #[tauri::command]
 fn get_state(state: State<AppState>) -> Snapshot {
     let settings = state.settings.lock().unwrap().clone();
+    let email = Session::load().map(|s| s.email);
     Snapshot {
         game_found: settings.game_found(),
         game_version: config::installed_version(&settings.resolved_game_dir()),
         game_exe: (!settings.game_dir.is_empty()).then(|| settings.exe().to_string_lossy().into_owned()),
-        email: Session::load().map(|s| s.email),
+        prefill_email: email.clone().or_else(config::prefill_email),
+        login_notice: state.forced_login.load(Ordering::SeqCst).then(|| t("login_after_migration").to_string()),
+        email,
         platform: if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" },
         version: env!("CARGO_PKG_VERSION"),
         locales: config::LOCALES,
@@ -153,6 +162,9 @@ async fn login(state: State<'_, AppState>, email: String, password: String) -> R
     Session { email: check.email.clone(), token: token.token, expires: token.expires }
         .save()
         .map_err(|e| tf("session_save", &[&e]))?;
+    // the login epoch is satisfied: the notice and the prefill of the dropped session are done
+    state.forced_login.store(false, Ordering::SeqCst);
+    config::forget_prefill_email();
     Ok(check.email.to_lowercase())
 }
 
@@ -476,10 +488,17 @@ fn wait_for_client(child_pid: u32) -> Option<patcher::ProcessMemory> {
 pub fn run() {
     // before the window: a downloaded update is swapped in and the new build takes over
     update::apply_pending();
+    // a new login epoch drops the saved token once: the player types the password, which is what makes the server
+    // store the 64-byte Battle.net key again
+    let forced_login = config::enforce_auth_epoch();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .manage(AppState { settings: Mutex::new(Settings::load()), playing: AtomicBool::new(false) })
+        .manage(AppState {
+            settings: Mutex::new(Settings::load()),
+            playing: AtomicBool::new(false),
+            forced_login: AtomicBool::new(forced_login),
+        })
         .invoke_handler(tauri::generate_handler![
             get_state, save_settings, set_language, detect_locale, resolve_game_dir, login, logout, server_status, news, checks, repair, play,
             check_update, install_update, relaunch, check_client, cleanup_wine, reset_prefix

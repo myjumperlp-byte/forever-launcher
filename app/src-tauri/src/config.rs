@@ -98,6 +98,11 @@ pub struct Session {
     pub expires: u64,
 }
 
+/// Login epoch of this build. A build that raises it drops the saved 30-day token once, so every player makes one
+/// full password login: that is what makes the server store the 64-byte Battle.net session key again (patch 0012,
+/// see forever_docker/docs/session-key-column-split-2026-11-30.md). Raise it only together with such a change.
+pub const AUTH_EPOCH: u32 = 1;
+
 pub const LOCALES: &[&str] = &["frFR", "enUS", "enGB", "deDE", "esES", "esMX", "itIT", "ptBR", "ruRU", "koKR", "zhCN", "zhTW"];
 
 pub fn home() -> PathBuf {
@@ -288,17 +293,85 @@ impl Settings {
     }
 }
 
+/// Files of the settings folder that belong to the login: the saved session, the login epoch it satisfies, and the
+/// address the login form is prefilled with after an epoch reset.
+const SESSION_FILE: &str = "session.json";
+const AUTH_EPOCH_FILE: &str = "auth-epoch";
+const LOGIN_EMAIL_FILE: &str = "login-email";
+
 impl Session {
+    fn load_from(dir: &Path) -> Option<Self> {
+        read_json::<Session>(&dir.join(SESSION_FILE)).filter(|s| !s.token.is_empty())
+    }
+
     pub fn load() -> Option<Self> {
-        read_json::<Session>(&config_dir().join("session.json")).filter(|s| !s.token.is_empty())
+        Self::load_from(&config_dir())
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        write_private(&config_dir().join("session.json"), &serde_json::to_vec(self).unwrap())
+        write_private(&config_dir().join(SESSION_FILE), &serde_json::to_vec(self).unwrap())
     }
 
     pub fn clear() {
-        let _ = std::fs::remove_file(config_dir().join("session.json"));
+        let _ = std::fs::remove_file(config_dir().join(SESSION_FILE));
+    }
+}
+
+/// The login epoch the settings folder has seen; 0 for every folder written before the first epoch-aware build.
+fn parse_epoch(text: Option<&str>) -> u32 {
+    text.and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+}
+
+fn stored_epoch(dir: &Path) -> u32 {
+    parse_epoch(std::fs::read_to_string(dir.join(AUTH_EPOCH_FILE)).ok().as_deref())
+}
+
+/// The address of the session the last epoch dropped, to prefill the login form.
+fn prefill_email_in(dir: &Path) -> Option<String> {
+    let email = std::fs::read_to_string(dir.join(LOGIN_EMAIL_FILE)).ok()?;
+    let email = email.trim();
+    (!email.is_empty()).then(|| email.to_string())
+}
+
+pub fn prefill_email() -> Option<String> {
+    prefill_email_in(&config_dir())
+}
+
+pub fn forget_prefill_email() {
+    let _ = std::fs::remove_file(config_dir().join(LOGIN_EMAIL_FILE));
+}
+
+/// The reset itself, on the settings folder it is given: None when that folder already saw this epoch, else
+/// Some(true) when a saved session was dropped and Some(false) when there was none (a fresh install). No logging
+/// here, so a test can run it on a temporary folder without writing into the player's launcher folder.
+fn enforce_epoch_in(dir: &Path) -> Option<bool> {
+    if stored_epoch(dir) >= AUTH_EPOCH {
+        return None;
+    }
+    let session = Session::load_from(dir);
+    if let Some(session) = &session {
+        let _ = write_private(&dir.join(LOGIN_EMAIL_FILE), session.email.as_bytes());
+    }
+    let _ = std::fs::remove_file(dir.join(SESSION_FILE));
+    let _ = write_private(&dir.join(AUTH_EPOCH_FILE), AUTH_EPOCH.to_string().as_bytes());
+    Some(session.is_some())
+}
+
+/// One-time full login: when this build's epoch is newer than the one the settings folder recorded, the saved token
+/// is dropped (the address is kept for the form) and the epoch is written. The next login is a password login, which
+/// makes the server store the 64-byte Battle.net session key again. true: a stored session was dropped, so the login
+/// view says why it asks for the password. A second start does nothing (the epoch file is current), and a fresh
+/// install has no session to drop.
+pub fn enforce_auth_epoch() -> bool {
+    match enforce_epoch_in(&config_dir()) {
+        None => false,
+        Some(dropped) => {
+            log_line(format!(
+                "auth: epoch {AUTH_EPOCH}, {} (full password login required once)",
+                if dropped { "saved session dropped" } else { "no session stored" }
+            ));
+            dropped
+        }
     }
 }
 
@@ -604,6 +677,53 @@ mod tests {
         let empty = root.join("Data");
         assert_eq!(game_dir(&empty), empty);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A settings folder of its own, so the tests never touch the player's real launcher folder.
+    fn temp_config_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("forever-launcher-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_session(dir: &Path, session: &Session) {
+        std::fs::write(dir.join(SESSION_FILE), serde_json::to_vec(session).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_new_auth_epoch_drops_the_session_and_keeps_the_address() {
+        let dir = temp_config_dir("auth-epoch-drop");
+        // what an older build left behind: a 30-day token, and no epoch file
+        write_session(&dir, &Session { email: "Player@Example.test".into(), token: "old-token".into(), expires: 42 });
+
+        assert_eq!(enforce_epoch_in(&dir), Some(true));
+        // the token is gone, so the next login is a password login ...
+        assert!(!dir.join(SESSION_FILE).exists());
+        // ... the address is kept for the form ...
+        assert_eq!(prefill_email_in(&dir).as_deref(), Some("Player@Example.test"));
+        // ... and the epoch is recorded, so this happens once
+        assert_eq!(stored_epoch(&dir), AUTH_EPOCH);
+
+        // a login made since: a second start keeps it
+        write_session(&dir, &Session { email: "player@example.test".into(), token: "new-token".into(), expires: 43 });
+        assert_eq!(enforce_epoch_in(&dir), None);
+        assert_eq!(Session::load_from(&dir).map(|s| s.token).as_deref(), Some("new-token"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_auth_epoch_asks_for_the_password_once() {
+        // no epoch file at all, an empty one, or garbage: the folder predates the epoch
+        assert_eq!(parse_epoch(None), 0);
+        assert!(parse_epoch(Some("")) < AUTH_EPOCH);
+        assert!(parse_epoch(Some("not a number")) < AUTH_EPOCH);
+        // a folder whose epoch file is behind this build's also asks for the password
+        assert!(parse_epoch(Some("0")) < AUTH_EPOCH);
+        // the same epoch, or one a newer build wrote: the saved login stays
+        assert_eq!(parse_epoch(Some(&AUTH_EPOCH.to_string())), AUTH_EPOCH);
+        assert!(parse_epoch(Some("999")) >= AUTH_EPOCH);
+        assert_eq!(parse_epoch(Some(" 3 ")), 3);
     }
 
     #[test]

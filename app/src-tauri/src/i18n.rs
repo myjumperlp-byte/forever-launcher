@@ -69,6 +69,8 @@ const MESSAGES: &[(&str, Texts)] = &[
     ("login_first", ["connectez-vous d'abord", "log in first", "inicia sesión primero", "entre na sua conta primeiro"]),
     ("session_expired", ["session expirée : reconnectez-vous", "session expired: log in again", "sesión caducada: vuelve a iniciar sesión", "sessão expirada: entre novamente"]),
     ("session_save", ["enregistrement de la session : {}", "saving the session: {}", "guardando la sesión: {}", "salvando a sessão: {}"]),
+    // a new login epoch: the saved token was dropped once, so the server stores the 64-byte key again
+    ("login_after_migration", ["Reconnexion nécessaire : saisissez votre mot de passe une fois — le serveur a été migré.", "Sign in again: enter your password once — the server was migrated.", "Vuelve a iniciar sesión: introduce tu contraseña una vez — el servidor se migró.", "Entre novamente: digite sua senha uma vez — o servidor foi migrado."]),
     ("launch_failed", ["lancement de {} : {}", "starting {}: {}", "iniciando {}: {}", "iniciando {}: {}"]),
     ("wtf_folder", ["dossier WTF : {}", "WTF folder: {}", "carpeta WTF: {}", "pasta WTF: {}"]),
     ("registry", ["registre : {}", "registry: {}", "registro: {}", "registro: {}"]),

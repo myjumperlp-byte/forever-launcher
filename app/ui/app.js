@@ -45,6 +45,10 @@ async function refresh() {
   $('signup').hidden = !state.settings.server.website;
   const logged = !!state.email;
   $('view-login').hidden = logged;
+  // a new login epoch asks for the password once: say why, and keep the address of the dropped session
+  $('login-notice').hidden = logged || !state.loginNotice;
+  $('login-notice').textContent = logged ? '' : state.loginNotice || '';
+  if (!logged && state.prefillEmail && !$('email').value) $('email').value = state.prefillEmail;
   $('view-play').hidden = !logged;
   $('account').hidden = !logged;
   $('game-field').textContent = `${state.settings.server.name || 'Legacy of Azeroth'} ${state.gameVersion || '—'}`;

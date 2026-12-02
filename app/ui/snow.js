@@ -32,7 +32,7 @@
   let piles = [];
   let flakes = [];
   let saved = load();        // key -> settled flakes
-  let w = 0, h = 0, raf = 0, last = 0, ambient = 0, saveTimer = 0, running = false;
+  let w = 0, h = 0, raf = 0, last = 0, ambient = 0, saveTimer = 0;
 
   function load() {
     try {
@@ -203,14 +203,8 @@
     draw();
   }
 
-  function stop() {
-    cancelAnimationFrame(raf);
-    raf = 0;
-    running = false;
-  }
-
   function start() {
-    if (running) return;
+    if (raf) return;           // one loop is enough
     layout();
     if (reduce.matches) {
       // no falling snow, but the settled pile stays visible - drawn again once the views have their rectangles
@@ -220,15 +214,9 @@
       return;
     }
     flakes = Array.from({ length: FLAKES }, () => spawn(false));
-    running = true;
     last = performance.now();
     raf = requestAnimationFrame(frame);
   }
-
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) stop();
-    else if (!raf && !reduce.matches) start();
-  });
 
   // a click shakes the snow off that control - the pile starts again from nothing
   document.addEventListener('click', (event) => {

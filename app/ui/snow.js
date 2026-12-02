@@ -32,7 +32,7 @@
   let piles = [];
   let flakes = [];
   let saved = load();        // key -> settled flakes
-  let w = 0, h = 0, raf = 0, last = 0, tick = 0, ambient = 0, saveTimer = 0, running = false;
+  let w = 0, h = 0, raf = 0, last = 0, ambient = 0, saveTimer = 0, running = false;
 
   function load() {
     try {
@@ -199,10 +199,6 @@
     raf = requestAnimationFrame(frame);              // re-armed first: one bad frame must not end the snow
     const dt = Math.min(0.05, (now - last) / 1000);  // a stalled tab must not teleport every flake
     last = now;
-    tick += 1;
-    // view switches and re-rendered news happen under us; with no control found yet (the first frames, before the
-    // views are shown) every frame looks again, so the snow cannot be missing for the first half second
-    if (tick % 30 === 0 || !piles.length) layout();
     step(dt);
     draw();
   }
@@ -245,6 +241,11 @@
       saveSoon();
     }
   }, true);
+
+  // The controls move under the snow: a view switch, the step line, re-rendered news, the window being resized. The
+  // piles follow at once instead of waiting for the next tick, so a pile never hangs next to its button.
+  new MutationObserver(() => layout()).observe(document.body, { subtree: true, childList: true, attributes: true });
+  window.addEventListener('resize', () => { layout(); draw(); });
 
   window.laosSnow = { start };
 })();

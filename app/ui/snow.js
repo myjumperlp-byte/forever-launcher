@@ -200,7 +200,9 @@
     const dt = Math.min(0.05, (now - last) / 1000);  // a stalled tab must not teleport every flake
     last = now;
     tick += 1;
-    if (tick % 30 === 0) layout();                   // view switches and re-rendered news happen under us
+    // view switches and re-rendered news happen under us; with no control found yet (the first frames, before the
+    // views are shown) every frame looks again, so the snow cannot be missing for the first half second
+    if (tick % 30 === 0 || !piles.length) layout();
     step(dt);
     draw();
   }

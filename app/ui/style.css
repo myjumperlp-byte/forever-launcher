@@ -276,7 +276,6 @@ legend { padding: 0; margin-bottom: 6px; font-size: 11px; font-weight: 700; colo
 body.christmas {
   /* the action colour of the season: berry red, with the brand's gold on the edge */
   --blue: #b3262b;
-  --blue-2: #8a1c20;
   --glass: rgba(8, 24, 18, 0.64);
   --glass-2: rgba(12, 32, 24, 0.84);
   --line: rgba(207, 230, 245, 0.13);

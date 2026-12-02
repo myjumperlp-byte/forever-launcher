@@ -1,7 +1,6 @@
-// Winter: snow falls over the launcher, settles on the controls and keeps piling up - the pile per control is
+// Winter: snow falls over the launcher, settles on the controls and keeps piling up. The pile per control is
 // remembered across starts, so it grows a little more every time the launcher opens. One canvas above the UI
-// (clicks pass through it), one animation frame loop, no dependencies. A click on a control shakes its own
-// snow off again.
+// (clicks pass through it), one frame loop, no dependencies. A click on a control shakes its own snow off.
 (() => {
   const canvas = document.getElementById('snow');
   if (!canvas) return;
@@ -12,22 +11,32 @@
   const TARGETS = '.btn:not(.ghost), .news-card, .card, .status, .drawer-head';
   const STORE = 'laos-snow';
   const FLAKES = 130;        // snow in the air
+  const STICK = 0.15;        // of the flakes that touch a control, this many settle on it
   const AMBIENT_MS = 2200;   // one more flake on a random control while nothing lands there
   const CAP_MIN = 14;
   const CAP_MAX = 90;
-  const BLOBS = 120;         // lumps in the shape of a pile, drawn as it grows
-  const STICK = 0.15;        // of the flakes that touch a control, this many settle on it
+  const LUMPS = 60;          // lumps the pile silhouette is made of
 
-  let w = 0, h = 0, dpr = 1;
-  let piles = [];            // { el, key, x, y, w, count, cap }
+  // One silhouette for every pile, drawn once: lumps spread around the middle (triangular, so thick there and
+  // thin at the rounded corners), biggest first, so a pile fills from its body outwards. Snow does not need a
+  // shape that survives a restart.
+  const SHAPE = (() => {
+    const lumps = [];
+    for (let i = 0; i < LUMPS; i += 1) {
+      const t = Math.min(1, Math.max(0, 0.5 + (Math.random() + Math.random() + Math.random() - 1.5) * 0.45));
+      lumps.push({ t, f: 0.25 + Math.random() * 0.75, r: 0.8 + Math.random() * 1.5, a: 0.78 + Math.random() * 0.22 });
+    }
+    return lumps.sort((a, b) => b.r - a.r);
+  })();
+
+  let piles = [];
   let flakes = [];
   let saved = load();        // key -> settled flakes
-  let raf = 0, last = 0, tick = 0, ambient = 0, saveTimer = 0, running = false;
+  let w = 0, h = 0, raf = 0, last = 0, tick = 0, ambient = 0, saveTimer = 0, running = false;
 
   function load() {
     try {
-      const raw = localStorage.getItem(STORE);
-      const data = raw ? JSON.parse(raw) : {};
+      const data = JSON.parse(localStorage.getItem(STORE) || '{}');
       return data && typeof data === 'object' ? data : {};
     } catch {
       return {};
@@ -46,41 +55,14 @@
     }, 1500);
   }
 
-  /// Stable name of a control between starts: tag, classes and the position among its own kind.
-  function keyOf(el, index) {
-    const cls = [...el.classList].sort().join('.');
-    return `${el.tagName.toLowerCase()}.${cls}:${index}`;
-  }
-
-  /// A tiny deterministic generator: one pile keeps its shape while it grows, and gets the same shape again
-  /// after a restart.
-  function seeded(key) {
-    let h = 2166136261;
-    for (let i = 0; i < key.length; i += 1) {
-      h ^= key.charCodeAt(i);
-      h = Math.imul(h, 16777619);
-    }
-    return () => {
-      h = Math.imul(h ^ (h >>> 15), 2246822507);
-      h = Math.imul(h ^ (h >>> 13), 3266489909);
-      return ((h ^= h >>> 16) >>> 0) / 4294967296;
-    };
-  }
-
-  /// The lumps of one pile: where along the edge, how high, how thick. Triangular distribution around the middle,
-  /// so the pile is thick there and thin at the rounded corners.
-  function shapeOf(key) {
-    const rand = seeded(key);
-    const lumps = [];
-    for (let i = 0; i < BLOBS; i += 1) {
-      const t = Math.min(1, Math.max(0, 0.5 + (rand() + rand() + rand() - 1.5) * 0.45));
-      lumps.push({ t, f: 0.25 + rand() * 0.75, r: 0.8 + rand() * 1.5, a: 0.78 + rand() * 0.22 });
-    }
-    return lumps.sort((a, b) => b.r - a.r);   // big lumps first: a pile grows in its body, not its edge
+  /// What a control is called between starts. The id first: a control that changes its look (Play turns into
+  /// "in game", `running` and all) must keep its pile instead of getting a new, empty one.
+  function baseOf(el) {
+    return el.id ? `#${el.id}` : `${el.tagName.toLowerCase()}.${[...el.classList].sort().join('.')}`;
   }
 
   function resize() {
-    dpr = Math.min(2, window.devicePixelRatio || 1);
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
     w = window.innerWidth;
     h = window.innerHeight;
     canvas.width = Math.round(w * dpr);
@@ -100,7 +82,7 @@
       const rect = el.getBoundingClientRect();
       // hidden views have no rectangle, and something tiny is not worth snow
       if (rect.width < 24 || rect.height < 10) continue;
-      const base = keyOf(el, 0).replace(/:\d+$/, '');
+      const base = baseOf(el);
       const index = seen.get(base) || 0;
       seen.set(base, index + 1);
       const key = `${base}:${index}`;
@@ -110,9 +92,8 @@
         x: rect.left,
         y: rect.top,
         w: rect.width,
-        count: Number(saved[key]) || 0,
+        count: saved[key] || 0,
         cap: Math.min(CAP_MAX, Math.max(CAP_MIN, Math.round(rect.width / 6))),
-        shape: shapeOf(key),
       });
     }
     piles = next;
@@ -165,8 +146,8 @@
     }
   }
 
-  /// The pile: a band that sits on the top edge plus overlapping lumps above it, thickest in the middle and
-  /// never over a label. Everything scales with the flakes that landed, so it visibly grows.
+  /// The pile: a ridge that sits on the top edge plus the lumps above it, thickest in the middle and never over a
+  /// label. Both scale with the flakes that landed, so it visibly grows.
   function drawPile(p) {
     const n = Math.min(p.count, p.cap);
     if (!n) return;
@@ -182,21 +163,18 @@
     ctx.fillStyle = 'rgb(250, 253, 255)';
     ctx.shadowColor = 'rgba(148, 188, 220, 0.55)';
     ctx.shadowBlur = 3;
-    // the ridge on the edge: overlapping circles, so it reads as one surface and not as a row of dots
-    const step = 2.5;
-    for (let x = left + 1; x < right - 1; x += step) {
-      const t = (x - left) / span;
-      const bell = Math.sin(Math.PI * t) ** 0.7;
+    // the ridge on the edge: overlapping circles, so the lumps read as one surface and not as a row of dots
+    for (let x = left + 1; x < right - 1; x += 2.5) {
+      const bell = Math.sin((Math.PI * (x - left)) / span) ** 0.7;
       ctx.globalAlpha = (0.55 + 0.4 * bell) * fullness;
       const r = 1.1 + bell * 1.2;
       ctx.beginPath();
       ctx.arc(x, p.y - r * 0.45, r, 0, Math.PI * 2);
       ctx.fill();
     }
-    // the body: the stored shape, of which only the front part is drawn
-    const visible = Math.round(p.shape.length * fullness);
+    const visible = Math.round(SHAPE.length * fullness);
     for (let i = 0; i < visible; i += 1) {
-      const s = p.shape[i];
+      const s = SHAPE[i];
       const bell = Math.sin(Math.PI * s.t) ** 0.8;
       ctx.globalAlpha = s.a * fullness;
       ctx.beginPath();
@@ -219,10 +197,10 @@
 
   function frame(now) {
     raf = requestAnimationFrame(frame);              // re-armed first: one bad frame must not end the snow
-    const dt = Math.min(0.05, (now - last) / 1000);   // a stalled tab must not teleport every flake
+    const dt = Math.min(0.05, (now - last) / 1000);  // a stalled tab must not teleport every flake
     last = now;
     tick += 1;
-    if (tick % 30 === 0) layout();                    // view switches and re-rendered news happen under us
+    if (tick % 30 === 0) layout();                   // view switches and re-rendered news happen under us
     step(dt);
     draw();
   }
@@ -231,6 +209,22 @@
     cancelAnimationFrame(raf);
     raf = 0;
     running = false;
+  }
+
+  function start() {
+    if (running) return;
+    layout();
+    if (reduce.matches) {
+      // no falling snow, but the settled pile stays visible - drawn again once the views have their rectangles
+      draw();
+      setTimeout(() => { layout(); draw(); }, 500);
+      setTimeout(() => { layout(); draw(); }, 1600);
+      return;
+    }
+    flakes = Array.from({ length: FLAKES }, () => spawn(false));
+    running = true;
+    last = performance.now();
+    raf = requestAnimationFrame(frame);
   }
 
   document.addEventListener('visibilitychange', () => {
@@ -250,21 +244,5 @@
     }
   }, true);
 
-  function start() {
-    if (running) return;
-    layout();
-    if (reduce.matches) {
-      // no falling snow, but the settled pile stays visible - drawn again once the views have their rectangles
-      draw();
-      setTimeout(() => { layout(); draw(); }, 500);
-      setTimeout(() => { layout(); draw(); }, 1600);
-      return;
-    }
-    flakes = Array.from({ length: FLAKES }, () => spawn(false));
-    running = true;
-    last = performance.now();
-    raf = requestAnimationFrame(frame);
-  }
-
-  window.laosSnow = { start, layout, clear: () => { saved = {}; saveSoon(); layout(); } };
+  window.laosSnow = { start };
 })();

@@ -80,6 +80,76 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
     const HOSTS: &str = r"C:\Windows\System32\drivers\etc\hosts";
+    /// What the elevated copy could not do. It only sends its exit code back, so the reason is written here.
+    const REPORT: &str = "admin-setup.log";
+
+    /// The hosts file as text. A file an installer saved as UTF-16, or one with a byte that is not UTF-8, is
+    /// converted instead of ending the repair: `read_to_string` reported that as code 3, and nothing the player
+    /// could do (administrator, read-only flag) changed it.
+    fn hosts_text() -> Result<String, String> {
+        let bytes = match std::fs::read(HOSTS) {
+            Ok(bytes) => bytes,
+            // no file at all is not a reason to stop: it is written from scratch below
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+            Err(e) => return Err(format!("{HOSTS} : {e}")),
+        };
+        let text = if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+            let big_endian = bytes[0] == 0xFE;
+            let units: Vec<u16> = bytes[2..]
+                .chunks_exact(2)
+                .map(|c| if big_endian { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) })
+                .collect();
+            String::from_utf16_lossy(&units)
+        } else {
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        Ok(text.trim_start_matches('\u{feff}').to_string())
+    }
+
+    /// The hosts file with every line for `portal` replaced by ours and every other line kept.
+    fn hosts_with(ip: &IpAddr, portal: &str) -> Result<String, String> {
+        let text = hosts_text()?;
+        let mut out = String::with_capacity(text.len() + 64);
+        for line in text.lines() {
+            let addresses = line.split('#').next().unwrap_or("");
+            if addresses.split_whitespace().skip(1).any(|h| h.eq_ignore_ascii_case(portal)) {
+                continue;
+            }
+            out.push_str(line.trim_end());
+            out.push_str("\r\n");
+        }
+        out.push_str(&format!("{ip} {portal}  # Forever Launcher\r\n"));
+        Ok(out)
+    }
+
+    /// Writes the hosts file. When Windows refuses because of the read-only attribute it is cleared once and the
+    /// write retried: some installers put that flag back, and clearing it by hand then changes nothing.
+    fn write_hosts(body: &str) -> Result<(), String> {
+        let path = std::path::Path::new(HOSTS);
+        let result = match std::fs::write(path, body) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if let Ok(metadata) = std::fs::metadata(path) {
+                    let mut permissions = metadata.permissions();
+                    permissions.set_readonly(false);
+                    let _ = std::fs::set_permissions(path, permissions);
+                }
+                std::fs::write(path, body)
+            }
+            other => other,
+        };
+        result.map_err(|e| {
+            // access denied and a sharing violation both land here: a security tool holds or protects the file
+            let hint = if e.kind() == std::io::ErrorKind::PermissionDenied { t("hosts_denied_hint") } else { "" };
+            format!("{HOSTS} : {e}{hint}")
+        })
+    }
+
+    /// Leaves the reason in the launcher's folder for the process that started this one.
+    fn report(text: &str) {
+        let dir = crate::config::config_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join(REPORT), text);
+    }
 
     pub fn certificate_status(_: &Settings) -> (bool, String) {
         unsafe {
@@ -111,6 +181,8 @@ mod imp {
             return Err(t("bad_portal").into());
         }
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        // an old reason must not be shown as this run's reason
+        let _ = std::fs::remove_file(crate::config::config_dir().join(REPORT));
         let params = HSTRING::from(format!("--admin-setup {ip} {}", settings.server.portal));
         let file = HSTRING::from(exe.as_os_str());
         let mut info = SHELLEXECUTEINFOW {
@@ -131,33 +203,35 @@ mod imp {
             let _ = GetExitCodeProcess(info.hProcess, &mut code);
             let _ = CloseHandle(info.hProcess);
             if code != 0 {
-                return Err(tf("install_failed", &[&code]));
+                let detail = std::fs::read_to_string(crate::config::config_dir().join(REPORT))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                // "code 3" alone says nothing: the player needs the file and the reason Windows gave
+                let message = if detail.is_empty() {
+                    tf("install_failed", &[&code])
+                } else {
+                    format!("{} : {detail}", tf("install_failed", &[&code]))
+                };
+                crate::config::log_line(format!("prepare: {message}"));
+                return Err(message);
             }
         }
         Ok(())
     }
 
-    /// Runs in the elevated copy: `--admin-setup <ip> <portal>`. Returns the process exit code.
+    /// Runs in the elevated copy: `--admin-setup <ip> <portal>`. Returns the process exit code
+    /// (0 ok, 2 bad arguments, 3 hosts file, 4 certificate) and leaves the reason in `admin-setup.log`.
     pub fn admin_setup(ip: &str, portal: &str) -> i32 {
         let Ok(ip) = ip.parse::<IpAddr>() else { return 2 };
         if !valid_portal(portal) {
             return 2;
         }
-        let mut code = 0;
-        // hosts: drop old lines for the portal, add ours
-        match std::fs::read_to_string(HOSTS) {
-            Ok(text) => {
-                let mut lines: Vec<&str> = text
-                    .lines()
-                    .filter(|l| !l.split('#').next().unwrap_or("").split_whitespace().skip(1).any(|h| h.eq_ignore_ascii_case(portal)))
-                    .collect();
-                let entry = format!("{ip} {portal}  # Forever Launcher");
-                lines.push(&entry);
-                if std::fs::write(HOSTS, lines.join("\r\n") + "\r\n").is_err() {
-                    code = 3;
-                }
-            }
-            Err(_) => code = 3,
+        let mut problems: Vec<String> = Vec::new();
+        // hosts: drop old lines for the portal, add ours. Both steps are reported separately, so a locked file
+        // reads differently from one that could not be parsed.
+        if let Err(e) = hosts_with(&ip, portal).and_then(|body| write_hosts(&body)) {
+            problems.push(format!("hosts: {e}"));
         }
         // CA in the machine root store
         unsafe {
@@ -168,14 +242,19 @@ mod imp {
                 Ok(store) => {
                     if CertAddEncodedCertificateToStore(store, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, &der,
                                                         CERT_STORE_ADD_REPLACE_EXISTING, None).is_err() {
-                        code = 4;
+                        problems.push("certificate: Windows refused the certificate in the machine root store".into());
                     }
                     let _ = CertCloseStore(store, 0);
                 }
-                Err(_) => code = 4,
+                Err(_) => problems.push("certificate: the machine root store could not be opened".into()),
             }
         }
-        code
+        if problems.is_empty() {
+            return 0;
+        }
+        let hosts_failed = problems.iter().any(|p| p.starts_with("hosts:"));
+        report(&problems.join("\r\n"));
+        if hosts_failed { 3 } else { 4 }
     }
 
     /// Makes this PC trust the server's current CA (one UAC prompt). Ok(true): it had to be installed.

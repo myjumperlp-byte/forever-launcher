@@ -114,6 +114,7 @@ const MESSAGES: &[(&str, Texts)] = &[
     ("hosts_refused", ["autorisation refusée pour le fichier hosts", "permission refused for the hosts file", "permiso denegado para el archivo hosts", "permissão recusada para o arquivo hosts"]),
     ("hosts_write_failed", ["écriture du fichier hosts impossible : {}", "could not write the hosts file: {}", "no se pudo escribir el archivo hosts: {}", "não foi possível gravar o arquivo hosts: {}"]),
     ("hosts_write_failed_pkexec", ["écriture du fichier hosts impossible (pkexec)", "could not write the hosts file (pkexec)", "no se pudo escribir el archivo hosts (pkexec)", "não foi possível gravar o arquivo hosts (pkexec)"]),
+    ("hosts_denied_hint", [" — le fichier hosts est verrouillé ou protégé : désactive la protection du fichier hosts de l'antivirus et l'« Accès contrôlé aux dossiers » de Windows Defender, puis réessaie", " — the hosts file is locked or protected: turn off the antivirus' hosts protection and Windows Defender's \"Controlled folder access\", then try again", " — el archivo hosts está bloqueado o protegido: desactiva la protección del archivo hosts del antivirus y el «Acceso controlado a carpetas» de Windows Defender, y vuelve a intentarlo", " — o arquivo hosts está bloqueado ou protegido: desative a proteção do arquivo hosts do antivírus e o «Acesso controlado a pastas» do Windows Defender e tente de novo"]),
     ("cert_trust_failed", ["certificat non approuvé : {}", "certificate not trusted: {}", "certificado no aprobado: {}", "certificado não aprovado: {}"]),
     ("prefix_error", ["préfixe {} : {}", "prefix {}: {}", "prefijo {}: {}", "prefixo {}: {}"]),
     ("wine_not_found", ["wine est introuvable", "wine not found", "no se encontró wine", "wine não encontrado"]),
@@ -138,6 +139,8 @@ const MESSAGES: &[(&str, Texts)] = &[
     ("waiting_realm", ["en attente de l'entrée dans le royaume…", "waiting for the realm login…", "esperando la entrada al reino…", "aguardando a entrada no reino…"]),
     ("key_store_missing", ["magasin de clés introuvable : cette version du client n'est peut-être pas encore prise en charge", "key store not found: this client build may not be supported yet", "repositorio de claves no encontrado: puede que esta versión del cliente aún no sea compatible", "repositório de chaves não encontrado: talvez esta versão do cliente ainda não seja suportada"]),
     ("many_key_stores_patched", ["{} magasins de clés, tous corrigés", "{} key stores, all patched", "{} almacenes de claves, todos corregidos", "{} repositórios de chaves, todos corrigidos"]),
+    ("key_store_at", ["magasin de clés à {}", "key store at {}", "almacén de claves en {}", "repositório de chaves em {}"]),
+    ("key_store_shared", ["magasin de clés dans une zone partagée, non écrit : {}", "key store in a shared mapping, not written: {}", "almacén de claves en una zona compartida, sin escribir: {}", "repositório de chaves numa zona partilhada, não gravado: {}"]),
 ];
 
 #[cfg(test)]

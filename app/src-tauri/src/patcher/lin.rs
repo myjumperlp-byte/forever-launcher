@@ -1,7 +1,7 @@
 //! Linux: the game runs under Wine/Proton; its memory is reached through /proc/<pid>/mem (allowed because the
 //! launcher is an ancestor of the game with the default kernel.yama.ptrace_scope = 1).
 
-use super::Memory;
+use super::{Memory, Region};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
@@ -28,23 +28,35 @@ impl ProcessMemory {
     }
 }
 
+/// A line of `/proc/<pid>/maps` as a region to scan. Everything the client can write is read: the anonymous heap, the
+/// writable data sections of its own mappings and shared ones (Wine keeps parts of a client's data in a file it maps),
+/// because the key store need not sit on the heap. Write-protected pages are skipped (the client writes its key there)
+/// and so are the kernel pages (`[vvar]`, `[vdso]`), which hold no client data. `private` says whether a write stays
+/// in this process: through a shared mapping it would also reach the file behind it.
+fn region_from_maps_line(line: &str) -> Option<Region> {
+    let mut f = line.split_whitespace();
+    let range = f.next()?;
+    let perms = f.next()?;
+    let _offset = f.next()?;
+    let _dev = f.next()?;
+    let _inode = f.next()?;
+    let name = f.next().unwrap_or("");
+    if !perms.starts_with("rw") || name.starts_with("[v") {
+        return None;
+    }
+    let (lo, hi) = range.split_once('-')?;
+    Some(Region {
+        lo: u64::from_str_radix(lo, 16).ok()?,
+        hi: u64::from_str_radix(hi, 16).ok()?,
+        private: perms.ends_with('p'),
+        name: name.to_string(),
+    })
+}
+
 impl Memory for ProcessMemory {
-    fn regions(&self) -> Vec<(u64, u64)> {
+    fn regions(&self) -> Vec<Region> {
         let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/maps", self.pid)) else { return Vec::new() };
-        maps.lines()
-            .filter_map(|line| {
-                let mut f = line.split_whitespace();
-                let range = f.next()?;
-                let perms = f.next()?;
-                let inode = f.nth(2)?;
-                let path = f.next().unwrap_or("");
-                if perms != "rw-p" || inode != "0" || path.starts_with("[v") || path == "[stack]" {
-                    return None;
-                }
-                let (lo, hi) = range.split_once('-')?;
-                Some((u64::from_str_radix(lo, 16).ok()?, u64::from_str_radix(hi, 16).ok()?))
-            })
-            .collect()
+        maps.lines().filter_map(region_from_maps_line).collect()
     }
 
     fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
@@ -95,6 +107,83 @@ fn is_client(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/maps"))
         .map(|m| m.lines().any(|l| client_path(&l.trim_end().to_lowercase())))
         .unwrap_or(false)
+}
+
+/// Why a Wow.exe process cannot be read, one line per candidate, for `launcher.log`. The patcher writes the server's
+/// Ed25519 key into the running game's key store; when the kernel refuses the access (another user namespace, a
+/// `kernel.yama.ptrace_scope` above 1, a sandbox), the client keeps Blizzard's key and the game only reports
+/// "server identity check failed" about six seconds after the realm connection. Without this line the launcher log
+/// cannot tell that refusal apart from a key store the scan did not recognise.
+pub fn diagnose() -> Vec<String> {
+    let me = std::process::id();
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return vec!["/proc is not readable".to_string()];
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        if pid == me {
+            continue;
+        }
+        let argv0 = std::fs::read(format!("/proc/{pid}/cmdline"))
+            .ok()
+            .map(|c| String::from_utf8_lossy(c.split(|b| *b == 0).next().unwrap_or(&[])).replace('\\', "/").to_lowercase())
+            .unwrap_or_default();
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .map(|p| p.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let mapped = std::fs::read_to_string(format!("/proc/{pid}/maps"))
+            .map(|m| m.lines().any(|l| client_path(&l.trim_end().to_lowercase())))
+            .unwrap_or(false);
+        if !(client_path(&argv0) || mapped || client_path(&exe)) {
+            continue;
+        }
+        let reason = match std::fs::OpenOptions::new().read(true).write(true).open(format!("/proc/{pid}/mem")) {
+            Ok(_) => "memory readable".to_string(),
+            Err(e) => e.to_string(),
+        };
+        out.push(format!("pid {pid}: argv0 \"{argv0}\", exe \"{exe}\" - {reason}"));
+    }
+    if out.is_empty() {
+        out.push("no Wow.exe process in /proc".to_string());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn takes_every_writable_region_of_the_client() {
+        let heap = region_from_maps_line("7f2c2c000000-7f2c2c021000 rw-p 00000000 00:00 0                          [heap]").unwrap();
+        assert!(heap.private);
+        assert_eq!((heap.lo, heap.hi, heap.name.as_str()), (0x7f2c2c000000, 0x7f2c2c021000, "[heap]"));
+        assert_eq!(heap.label(), "0x7f2c2c000000-0x7f2c2c021000 rw-p [heap]");
+
+        // the client's own data section: file-backed, so the old inode-0 filter never read it
+        let data = region_from_maps_line(
+            "7b4000010000-7b4000030000 rw-p 0002f000 00:2f 1234567                    /games/_forever_/Wow.exe",
+        )
+        .unwrap();
+        assert!(data.private);
+        assert_eq!(data.name, "/games/_forever_/Wow.exe");
+
+        // shared: read, never written
+        let shared = region_from_maps_line(
+            "7f2c2d000000-7f2c2d100000 rw-s 00000000 00:01 987                        /dev/shm/wine-heap",
+        )
+        .unwrap();
+        assert!(!shared.private);
+        assert!(shared.label().contains("rw-s"), "{}", shared.label());
+
+        // read-only pages cannot hold a key the client writes
+        assert!(region_from_maps_line("7b4000000000-7b4000010000 r--p 00000000 00:2f 1234567 /games/_forever_/Wow.exe").is_none());
+        // kernel pages carry no client data
+        assert!(region_from_maps_line("7ffd00000000-7ffd00001000 rw-p 00000000 00:00 0 [vvar]").is_none());
+        assert!(region_from_maps_line("7ffd00001000-7ffd00002000 rw-p 00000000 00:00 0 [vdso]").is_none());
+    }
 }
 
 /// The game process: the Wow.exe / WowB.exe Wine process using the most memory (the launcher stub uses ~30 MB).

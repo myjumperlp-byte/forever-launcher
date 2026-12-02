@@ -1,6 +1,6 @@
 //! Windows: ReadProcessMemory / WriteProcessMemory on the Wow.exe (or WowB.exe) process started by the launcher.
 
-use super::Memory;
+use super::{Memory, Region};
 use std::ffi::c_void;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE};
 use windows::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
@@ -47,7 +47,7 @@ impl ProcessMemory {
 }
 
 impl Memory for ProcessMemory {
-    fn regions(&self) -> Vec<(u64, u64)> {
+    fn regions(&self) -> Vec<Region> {
         let mut out = Vec::new();
         let mut addr: usize = 0;
         loop {
@@ -60,7 +60,7 @@ impl Memory for ProcessMemory {
             }
             let base = info.BaseAddress as usize;
             if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE && info.Protect == PAGE_READWRITE {
-                out.push((base as u64, (base + info.RegionSize) as u64));
+                out.push(Region { lo: base as u64, hi: (base + info.RegionSize) as u64, private: true, name: String::new() });
             }
             let next = base.saturating_add(info.RegionSize);
             if next <= addr {

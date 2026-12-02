@@ -74,7 +74,11 @@ struct GameEvent {
 }
 
 fn emit(app: &AppHandle, kind: &'static str, message: impl Into<String>) {
-    let _ = app.emit("game", GameEvent { kind, message: message.into() });
+    let message = message.into();
+    // the UI shows it and launcher.log keeps it: a start that fails in the game - a key store the patcher never
+    // found, a key it could not write - has to be readable afterwards without a screen
+    log_line(format!("{kind}: {message}"));
+    let _ = app.emit("game", GameEvent { kind, message });
 }
 
 /// One line in launcher.log (same folder as settings.json): what was written where and how the start went,
@@ -475,10 +479,20 @@ fn wait_for_client(child_pid: u32) -> Option<patcher::ProcessMemory> {
         return Some(m);
     }
     let _ = child_pid;
-    for _ in 0..180 {
+    for i in 0..180 {
         if let Some(m) = patcher::find_client() {
             return Some(m);
         }
+        // the game is up long before this: a process that is there but cannot be opened (ptrace refused) would
+        // otherwise stay invisible until the 3 minutes are over, and the only message left is the client's
+        #[cfg(target_os = "linux")]
+        if i == 9 {
+            for line in patcher::diagnose() {
+                log_line(format!("patcher: {line}"));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = i;
         std::thread::sleep(Duration::from_secs(1));
     }
     None

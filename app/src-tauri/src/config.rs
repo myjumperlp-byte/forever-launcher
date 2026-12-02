@@ -246,8 +246,17 @@ impl Settings {
             s.game_dir = channel.to_string_lossy().into_owned();
             let _ = s.save();
         }
-        if s.locale.is_empty() {
-            s.locale = installed_locale(Path::new(&s.game_dir)).unwrap_or_else(|| "enUS".into());
+        // The client decides the language, on every start: a value an older launcher forced into the config - or one
+        // left behind by a client that has since been installed in another language - must not outlive the install
+        // it was read from. That stale value is what gave English clients German quest and NPC text. Without
+        // `.build.info` (an unusual folder) the saved value is the only information there is.
+        match installed_languages(Path::new(&s.game_dir)).text_locale(&s.locale) {
+            Some(locale) if locale != s.locale => {
+                s.locale = locale;
+                let _ = s.save();
+            }
+            _ if s.locale.is_empty() => s.locale = "enUS".into(),
+            _ => {}
         }
         #[cfg(target_os = "linux")]
         {
@@ -427,12 +436,142 @@ fn cells(line: &str) -> Vec<String> {
     line.split('|').map(|c| c.split('!').next().unwrap_or("").to_string()).collect()
 }
 
+/// Languages the client in that folder actually has installed, from the `Tags` column of its `.build.info` row:
+/// `enUS text?` and `deDE speech?` name the text and the voice language. A row carries one tag set per installed
+/// language part, separated by ':' - the German client on the server, for example, has `... deDE speech?` in its
+/// first set and `... deDE text?` in the next one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Languages {
+    pub text: Vec<String>,
+    pub speech: Vec<String>,
+}
+
+impl Languages {
+    /// The text language to hand the client: the one it already uses when this install has it, else English
+    /// (enUS, enGB), else the first installed one. None when the client names no text language at all - a folder
+    /// without `.build.info`, or a client that was never fully installed.
+    pub fn text_locale(&self, current: &str) -> Option<String> {
+        if self.text.iter().any(|l| l == current) {
+            return Some(current.to_string());
+        }
+        for english in ["enUS", "enGB"] {
+            if self.text.iter().any(|l| l == english) {
+                return Some(english.to_string());
+            }
+        }
+        self.text.first().cloned()
+    }
+
+    /// Voice language: only a language the client has as `speech` can be set. Anything else has to stay unset, so
+    /// the client keeps its own choice instead of being sent to voices it does not have.
+    pub fn speech_locale(&self, text: &str) -> Option<String> {
+        self.speech.iter().any(|l| l == text).then(|| text.to_string())
+    }
+}
+
+/// Tag set of one installed language part: `OSX x86_64 EU? geoip-DE? deDE text?` names `deDE` as text language.
+fn tag_languages(tags: &str) -> Languages {
+    let mut found = Languages::default();
+    for set in tags.split(':') {
+        let tokens: Vec<&str> = set.split_whitespace().map(|t| t.trim_end_matches('?')).collect();
+        for pair in tokens.windows(2) {
+            let (locale, kind) = (pair[0], pair[1]);
+            if !LOCALES.contains(&locale) {
+                continue;
+            }
+            let target = match kind {
+                "text" => &mut found.text,
+                "speech" => &mut found.speech,
+                _ => continue,
+            };
+            if !target.iter().any(|l| l == locale) {
+                target.push(locale.to_string());
+            }
+        }
+    }
+    found
+}
+
+/// Languages installed with the client in that folder, read on every start: the client decides the language, not
+/// a value saved by an older launcher or for an older install.
+pub fn installed_languages(game_dir: &Path) -> Languages {
+    let Some(info) = BuildInfo::read(game_dir) else { return Languages::default() };
+    let Some(row) = info.row(game_dir) else { return Languages::default() };
+    let Some(tags) = info.column("Tags").and_then(|i| row.get(i)) else { return Languages::default() };
+    tag_languages(tags)
+}
+
 /// Language installed with the client in that folder (to preselect it).
 pub fn installed_locale(game_dir: &Path) -> Option<String> {
-    let info = BuildInfo::read(game_dir)?;
-    let row = info.row(game_dir)?;
-    let tags = row.get(info.column("Tags")?)?;
-    LOCALES.iter().find(|l| tags.contains(&format!("{l} text"))).map(|l| l.to_string())
+    installed_languages(game_dir).text_locale("")
+}
+
+#[cfg(test)]
+mod locale_tests {
+    use super::*;
+
+    /// An install of the live client whose `.build.info` carries these tags.
+    fn install(name: &str, tags: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("forever-launcher-locale-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let game = root.join(LIVE_DIR);
+        std::fs::create_dir_all(&game).unwrap();
+        let header = "Branch!STRING:0|Tags!STRING:0|Version!STRING:0|Product!STRING:0";
+        std::fs::write(root.join(".build.info"), format!("{header}\neu|{tags}||wowf\n")).unwrap();
+        game
+    }
+
+    #[test]
+    fn reads_the_text_and_speech_tags_of_the_german_client() {
+        let game = install(
+            "german",
+            "OSX x86_64 EU? geoip-DE? deDE speech?:OSX x86_64 EU? geoip-DE? deDE text?",
+        );
+        let languages = installed_languages(&game);
+        assert_eq!(languages.text, ["deDE"]);
+        assert_eq!(languages.speech, ["deDE"]);
+        // a saved value of another client install does not survive
+        assert_eq!(languages.text_locale("enUS").as_deref(), Some("deDE"));
+        let _ = std::fs::remove_dir_all(game.parent().unwrap());
+    }
+
+    #[test]
+    fn an_english_install_replaces_a_stale_german_value() {
+        let game = install("english", "Windows x86_64 EU? enUS text?:Windows x86_64 EU? enUS speech?");
+        let languages = installed_languages(&game);
+        assert_eq!(languages.text_locale("deDE").as_deref(), Some("enUS"));
+        let _ = std::fs::remove_dir_all(game.parent().unwrap());
+    }
+
+    #[test]
+    fn keeps_the_language_when_the_client_has_several() {
+        let game = install("both", "Windows x86_64 EU? enUS text? deDE text?:Windows x86_64 EU? enUS speech?");
+        let languages = installed_languages(&game);
+        assert_eq!(languages.text_locale("deDE").as_deref(), Some("deDE"));
+        assert_eq!(languages.text_locale("frFR").as_deref(), Some("enUS"));
+        let _ = std::fs::remove_dir_all(game.parent().unwrap());
+    }
+
+    #[test]
+    fn a_voice_language_is_only_used_when_installed() {
+        let game = install("text-only", "Windows x86_64 EU? enUS text?");
+        let languages = installed_languages(&game);
+        assert_eq!(languages.text_locale("enUS").as_deref(), Some("enUS"));
+        // english text, no english voices installed: the client keeps its own audio setting
+        assert_eq!(languages.speech_locale("enUS"), None);
+        let _ = std::fs::remove_dir_all(game.parent().unwrap());
+    }
+
+    #[test]
+    fn a_folder_without_build_info_names_no_language() {
+        let root = std::env::temp_dir().join(format!("forever-launcher-locale-none-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let game = root.join(LIVE_DIR);
+        std::fs::create_dir_all(&game).unwrap();
+        assert_eq!(installed_languages(&game), Languages::default());
+        assert_eq!(installed_locale(&game), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 /// Full client version (e.g. 1.60.1.70938), from the Version column of .build.info next to the game folder.

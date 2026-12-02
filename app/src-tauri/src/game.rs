@@ -12,6 +12,12 @@ use std::process::Stdio;
 pub const WTF_NAME: &str = "ForeverLauncher.wtf";
 /// The client's own settings file, next to the one it is started with.
 const BASE_WTF: &str = "Config.wtf";
+/// The client can keep keybinds, macros and interface settings on the server instead of in its WTF folder. This
+/// server stores no such copy, and the client does not treat an empty answer as "nothing here": on every login it
+/// renames `bindings-cache.wtf` to `bindings-cache.old` and writes a cache with the defaults, so a player's binds
+/// are gone after each login and rebinding cannot win - deleted cache files included. These cvars keep the client
+/// on its own files. `synchronizeSettings` covers the interface settings that go with them.
+const LOCAL_UI_SETTINGS: [&str; 4] = ["synchronizeConfig", "synchronizeBindings", "synchronizeMacros", "synchronizeSettings"];
 /// Where the client reads the login ticket. The live client is the Battle.net product `wowf`, the Classic beta was
 /// `WoW`; both are written because each client only reads its own one.
 #[cfg(not(target_os = "macos"))]
@@ -20,34 +26,64 @@ const LAUNCH_OPTIONS: [&str; 2] = [
     r"Software\Blizzard Entertainment\Battle.net\Launch Options\WoWF",
 ];
 
-/// WTF/Config.wtf and WTF/ForeverLauncher.wtf: the portal and the language, forced before every start.
+/// WTF/Config.wtf and WTF/ForeverLauncher.wtf: the portal and the client's own language, set before every start.
 ///
 /// The client saves its settings when it closes and writes `SET portal "EU"` back, so both files are set again on
-/// every start. Both files stay writable: the client also saves keybinds and macros into the WTF folder, and a
-/// read-only file there made it drop those writes (players got their keybinds reset after every loading screen).
-/// The portal is rewritten before each start either way, so the game cannot end up at Blizzard.
+/// every start. The language is read from the client itself on every start (`installed_languages`): a saved
+/// `textLocale` of an older client install - the German value an older launcher forced on an English client - is
+/// replaced by what this install actually has, and `audioLocale` is only written for a language the client has as
+/// voice. Both files stay writable: the client also saves keybinds and macros into the WTF folder, and a read-only
+/// file there made it drop those writes (players got their keybinds reset after every loading screen). The portal
+/// is rewritten before each start either way, so the game cannot end up at Blizzard. Keybinds and macros are also
+/// pinned to these files (`LOCAL_UI_SETTINGS`): this server keeps no copy of them, and a client that asks for one
+/// rewrites the player's cache with defaults on every login.
 pub fn write_wtf(settings: &Settings) -> Result<(), String> {
     let dir = Path::new(&settings.game_dir).join("WTF");
     std::fs::create_dir_all(&dir).map_err(|e| tf("wtf_folder", &[&e]))?;
+    let languages = crate::config::installed_languages(Path::new(&settings.game_dir));
+    // the installed language wins over the saved one; without `.build.info` the saved value is all we know
+    let text = languages
+        .text_locale(&settings.locale)
+        .or_else(|| (!settings.locale.is_empty()).then(|| settings.locale.clone()));
+    // a voice language the client does not have cannot be used: the client keeps its own audio choice
+    let audio = text.as_deref().and_then(|t| languages.speech_locale(t));
     // both stay writable: the client saves settings, keybinds and macros there
-    write_portal(&dir, settings, BASE_WTF)?;
-    write_portal(&dir, settings, WTF_NAME)
+    write_portal(&dir, settings, BASE_WTF, text.as_deref(), audio.as_deref())?;
+    write_portal(&dir, settings, WTF_NAME, text.as_deref(), audio.as_deref())
 }
 
-fn write_portal(dir: &Path, settings: &Settings, name: &str) -> Result<(), String> {
+fn write_portal(
+    dir: &Path,
+    settings: &Settings,
+    name: &str,
+    text: Option<&str>,
+    audio: Option<&str>,
+) -> Result<(), String> {
     let path = dir.join(name);
     let shown = path.display().to_string();
     // an earlier start, or an older launcher, may have left the file read-only
     set_mode(&path, 0o644);
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let wanted = [
-        ("portal", settings.server.portal.clone()),
-        ("textLocale", settings.locale.clone()),
-        ("audioLocale", settings.locale.clone()),
-    ];
-    let mut lines: Vec<String> = text
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut wanted: Vec<(&str, String)> = vec![("portal", settings.server.portal.clone())];
+    // the portal is always ours, the voice language only when we write it - a leftover one is removed, because a
+    // forced language the client does not have is what made English clients talk German
+    let mut replaced = vec!["portal", "audioLocale"];
+    // keybinds, macros and interface settings stay in this file, never on the server (see LOCAL_UI_SETTINGS).
+    // Forced on every start like the portal, so a client that switched it on again cannot take them away.
+    for key in LOCAL_UI_SETTINGS {
+        wanted.push((key, "0".to_string()));
+        replaced.push(key);
+    }
+    if let Some(t) = text {
+        wanted.push(("textLocale", t.to_string()));
+        replaced.push("textLocale");
+    }
+    if let Some(a) = audio {
+        wanted.push(("audioLocale", a.to_string()));
+    }
+    let mut lines: Vec<String> = existing
         .lines()
-        .filter(|l| !wanted.iter().any(|(k, _)| l.starts_with(&format!("SET {k} "))))
+        .filter(|l| !replaced.iter().any(|k| l.starts_with(&format!("SET {k} "))))
         .map(str::to_string)
         .collect();
     for (k, v) in wanted {
@@ -245,5 +281,97 @@ mod tests {
         assert!(text.contains("GAME_ACCOUNT\"=\"WoW1\""));
         // a crashed client must exit instead of waiting in a winedbg dialog
         assert!(text.contains("ShowCrashDialog\"=dword:00000000"));
+    }
+}
+
+/// The WTF files are the place the client's language is decided from: these tests pin that a stale value cannot
+/// survive and that no voice language is forced on a client that does not have it.
+#[cfg(test)]
+mod wtf_tests {
+    use super::*;
+
+    /// A live client install whose `.build.info` carries these tags, plus the settings that point at it.
+    fn settings(name: &str, tags: &str, locale: &str) -> Settings {
+        let root = std::env::temp_dir().join(format!("forever-launcher-wtf-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let game = root.join(crate::config::LIVE_DIR);
+        std::fs::create_dir_all(&game).unwrap();
+        if !tags.is_empty() {
+            let header = "Branch!STRING:0|Tags!STRING:0|Version!STRING:0|Product!STRING:0";
+            std::fs::write(root.join(".build.info"), format!("{header}\neu|{tags}||wowf\n")).unwrap();
+        }
+        Settings { game_dir: game.to_string_lossy().into_owned(), locale: locale.into(), ..Default::default() }
+    }
+
+    /// The WTF file as written, with what an older launcher left in it.
+    fn configure(settings: &Settings, body: &[&str]) -> String {
+        let dir = Path::new(&settings.game_dir).join("WTF");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(BASE_WTF), body.join("\r\n") + "\r\n").unwrap();
+        write_wtf(settings).unwrap();
+        let text = std::fs::read_to_string(dir.join(BASE_WTF)).unwrap();
+        let _ = std::fs::remove_dir_all(Path::new(&settings.game_dir).parent().unwrap());
+        text
+    }
+
+    #[test]
+    fn an_english_client_is_not_given_german_text_or_voice() {
+        // the player's launcher still carries deDE, the client installed since then is English
+        let settings = settings("english", "Windows x86_64 EU? enUS text?:Windows x86_64 EU? enUS speech?", "deDE");
+        let text = configure(&settings, &["SET textLocale \"deDE\"", "SET audioLocale \"deDE\"", "SET portal \"EU\""]);
+        assert!(text.contains("SET textLocale \"enUS\""), "{text}");
+        assert!(text.contains("SET audioLocale \"enUS\""), "{text}");
+        assert!(!text.contains("deDE"), "{text}");
+    }
+
+    #[test]
+    fn a_german_client_keeps_german_text_and_voice() {
+        let settings = settings("german", "OSX x86_64 EU? deDE text?:OSX x86_64 EU? deDE speech?", "enUS");
+        let text = configure(&settings, &["SET portal \"EU\""]);
+        assert!(text.contains("SET textLocale \"deDE\""), "{text}");
+        assert!(text.contains("SET audioLocale \"deDE\""), "{text}");
+    }
+
+    #[test]
+    fn no_voice_language_is_written_when_the_client_has_none() {
+        // English text, no English voices installed: the client keeps its own audio setting
+        let settings = settings("no-voice", "Windows x86_64 EU? enUS text?", "deDE");
+        let text = configure(&settings, &["SET audioLocale \"deDE\"", "SET portal \"EU\""]);
+        assert!(text.contains("SET textLocale \"enUS\""), "{text}");
+        assert!(!text.contains("audioLocale"), "{text}");
+    }
+
+    #[test]
+    fn without_build_info_the_saved_language_stays() {
+        let settings = settings("unknown", "", "deDE");
+        let text = configure(&settings, &["SET portal \"EU\""]);
+        assert!(text.contains("SET textLocale \"deDE\""), "{text}");
+        assert!(!text.contains("audioLocale"), "{text}");
+    }
+
+    /// The client must not fetch its keybinds from the server: it would replace the player's cache with defaults on
+    /// every login (the reason a player's binds did not survive rebinding). A value an older start left behind is
+    /// replaced, not duplicated.
+    #[test]
+    fn keybinds_stay_in_the_local_files() {
+        let settings = settings("synchronize", "Windows x86_64 EU? enUS text?", "enUS");
+        let text = configure(
+            &settings,
+            &["SET portal \"EU\"", "SET synchronizeBindings \"1\"", "SET synchronizeMacros \"1\""],
+        );
+        for key in LOCAL_UI_SETTINGS {
+            assert!(text.lines().any(|l| l.trim() == format!("SET {key} \"0\"")), "{key} missing in {text}");
+            assert_eq!(text.matches(&format!("SET {key} ")).count(), 1, "{key} duplicated in {text}");
+        }
+        assert!(!text.contains("synchronizeBindings \"1\""), "{text}");
+    }
+
+    #[test]
+    fn the_portal_is_always_written() {
+        let settings = settings("portal", "Windows x86_64 EU? enUS text?", "enUS");
+        let text = configure(&settings, &["SET portal \"EU\"", "SET gxWindow \"1\""]);
+        assert!(text.contains("SET portal \"trinity.actual.battle.net\""), "{text}");
+        // settings the launcher does not own stay as the client wrote them
+        assert!(text.contains("SET gxWindow \"1\""), "{text}");
     }
 }

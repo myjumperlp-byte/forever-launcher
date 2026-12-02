@@ -267,3 +267,73 @@ legend { padding: 0; margin-bottom: 6px; font-size: 11px; font-weight: 700; colo
   .top-logo strong { font-size: 24px; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+/* ------------------------------------------------------------------ winter (1 Dec - 6 Jan) */
+/* Snow falls over the UI and settles on the controls; the piles grow while the launcher is open and are
+   remembered across starts (snow.js). A click on a control shakes its own snow off. */
+.snow { position: fixed; inset: 0; z-index: 30; pointer-events: none; }
+
+body.christmas {
+  /* the action colour of the season: berry red, with the brand's gold on the edge */
+  --blue: #b3262b;
+  --blue-2: #8a1c20;
+  --glass: rgba(8, 24, 18, 0.64);
+  --glass-2: rgba(12, 32, 24, 0.84);
+  --line: rgba(207, 230, 245, 0.13);
+  --line-2: rgba(207, 230, 245, 0.2);
+}
+body.christmas .bg { background-image: url("background-winter.webp"); }
+body.christmas .shade {
+  background:
+    linear-gradient(180deg, rgba(4, 12, 18, 0.82) 0%, rgba(4, 12, 18, 0) 20%),
+    linear-gradient(0deg, rgba(4, 16, 12, 0.96) 0%, rgba(4, 16, 12, 0.55) 32%, rgba(4, 12, 18, 0) 60%),
+    linear-gradient(90deg, rgba(4, 12, 18, 0.52) 0%, rgba(4, 12, 18, 0) 45%);
+}
+/* a thin garland under the top bar */
+body.christmas .topbar::after {
+  content: "";
+  position: absolute; left: 22px; right: 22px; bottom: 2px; height: 2px; border-radius: 2px;
+  background: linear-gradient(90deg, rgba(241, 196, 91, 0), rgba(241, 196, 91, 0.55) 18%, rgba(19, 64, 47, 0.9) 50%, rgba(241, 196, 91, 0.55) 82%, rgba(241, 196, 91, 0));
+  opacity: 0.75;
+}
+body.christmas .top-logo small::after { content: "  \2744"; color: var(--gold); }
+
+body.christmas .btn.play,
+body.christmas .btn.play-gear,
+body.christmas .btn.primary {
+  background: linear-gradient(180deg, #c22f34, #8a1c20);
+  border: 1px solid rgba(241, 196, 91, 0.55);
+  color: #fff8ec;
+}
+body.christmas .btn.primary:hover:not(:disabled),
+body.christmas .btn.play:hover:not(:disabled),
+body.christmas .btn.play-gear:hover:not(:disabled) { background: linear-gradient(180deg, #d43a3f, #9b2226); }
+body.christmas .btn.play { border-radius: 4px 0 0 4px; }
+body.christmas .btn.play-gear { border-radius: 0 4px 4px 0; border-left: 1px solid rgba(0, 0, 0, 0.28); }
+body.christmas .btn.play:disabled {
+  background: #23303a; border-color: var(--line-2); color: rgba(255, 255, 255, 0.5);
+}
+body.christmas .btn.play.running,
+body.christmas .btn.play.running + .play-gear {
+  background: linear-gradient(180deg, #2fbf6c, #1f9a55);
+  border-color: rgba(63, 212, 122, 0.5);
+}
+body.christmas .play-group { box-shadow: 0 12px 34px rgba(179, 38, 43, 0.34); }
+body.christmas .btn.light { background: #fff6e4; color: #6d171a; }
+body.christmas .btn.light:hover:not(:disabled) { background: #fffdf6; }
+body.christmas input:focus,
+body.christmas select:focus { border-color: var(--gold); box-shadow: 0 0 0 3px rgba(241, 196, 91, 0.22); }
+body.christmas a { color: #ffd98a; }
+body.christmas .status { background: rgba(4, 16, 12, 0.55); }
+body.christmas .avatar { background: linear-gradient(160deg, #1d5c46, #0e2a21); }
+body.christmas .card {
+  border-color: rgba(241, 196, 91, 0.2);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5), inset 0 0 0 1px rgba(241, 196, 91, 0.06);
+}
+body.christmas .drawer { background: rgba(10, 26, 20, 0.97); }
+body.christmas .news-card { border-color: rgba(207, 230, 245, 0.16); }
+body.christmas .news-card:hover { border-color: rgba(241, 196, 91, 0.45); }
+body.christmas .news-card .tag { color: #ffd98a; }
+body.christmas .news-card:nth-child(3n + 1) .thumb { background: radial-gradient(70% 80% at 30% 30%, rgba(120, 190, 235, 0.55), transparent), #0d2438; }
+body.christmas .news-card:nth-child(3n + 2) .thumb { background: radial-gradient(70% 80% at 70% 30%, rgba(179, 38, 43, 0.5), transparent), #2a1014; }
+body.christmas .news-card:nth-child(3n + 3) .thumb { background: radial-gradient(70% 80% at 50% 70%, rgba(35, 130, 95, 0.55), transparent), #0a2319; }

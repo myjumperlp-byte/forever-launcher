@@ -7,6 +7,18 @@ let state = null;      // snapshot from get_state
 let draft = null;      // settings being edited in the drawer
 let toastTimer = 0;
 
+// ------------------------------------------------------------------------------------------------ season
+// Winter look from 1 December to 6 January: the snow key art, red/gold controls and snow that settles on the
+// controls (snow.js). `?theme=christmas` / `?theme=normal` overrides the date, for a screenshot or a support call.
+(function season() {
+  const force = new URLSearchParams(location.search).get('theme');
+  const now = new Date();
+  const winter = now.getMonth() === 11 || (now.getMonth() === 0 && now.getDate() <= 6);
+  if (force ? force !== 'christmas' : !winter) return;
+  document.body.classList.add('christmas');
+  window.laosSnow?.start();
+})();
+
 function toast(text) {
   const t = $('toast');
   t.textContent = text;

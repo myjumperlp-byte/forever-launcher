@@ -12,6 +12,8 @@
     <div class="bg on"></div>
     <div class="shade"></div>
   </div>
+  <!-- winter: snow over the UI that settles on the controls (snow.js); clicks pass through -->
+  <canvas class="snow" id="snow" aria-hidden="true"></canvas>
 
   <header class="topbar">
     <div class="top-logo"><strong>LEGACY OF AZEROTH</strong><small>WoW 1.60 private server</small></div>
@@ -176,6 +178,7 @@
 
   <div class="toast" id="toast" hidden></div>
   <script src="i18n.js"></script>
+  <script src="snow.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

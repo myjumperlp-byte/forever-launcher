@@ -31,7 +31,7 @@ mod win;
 #[cfg_attr(target_os = "macos", allow(unused_imports))]
 pub use lin::{diagnose, find_client, ProcessMemory};
 #[cfg(windows)]
-pub use win::{find_client, ProcessMemory};
+pub use win::{find_client, resume, ProcessMemory};
 
 use crate::i18n::{t, tf};
 use memchr::memmem;
@@ -67,45 +67,48 @@ const SCAN_PAUSE: Duration = Duration::from_millis(250);
 const SCAN_PAUSE_IDLE: Duration = Duration::from_secs(2);
 const IDLE_AFTER: Duration = Duration::from_secs(60);
 
-/// A writable region of the client process.
+/// A region of the client process a key store can sit in.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Region {
     pub lo: u64,
     pub hi: u64,
-    /// `true` for a private mapping: a write stays in this process. `false` for a shared one, where the write would
-    /// also reach the file behind it, so such a region is only read - unless it is Wine's own memory (see `scratch`).
-    pub private: bool,
+    /// The mapping's permissions as `launcher.log` prints them: `rw-p` (private), `rw-s` (shared) or `r--p`.
+    pub perm: &'static str,
     /// The mapped file or kernel name (`/games/_forever_/Wow.exe`, `[heap]`), empty when anonymous.
     pub name: String,
-    /// `true` when the mapping is backed by a file on disk (`Wow.exe`, `/dev/shm/wine-heap`). Such a region is read in
-    /// the second, slower pass only: see `scan_hot`.
+    /// `true` when the mapping is backed by a file on disk (`Wow.exe`). Such a region is read in the second, slower
+    /// pass only: see `scan_hot`.
     pub backed: bool,
-    /// Wine's own memory: a memfd Wine maps for the client (the key store lives there under Proton), not a file on
-    /// disk. It belongs to the client process and is gone when it closes, so it may be written even when Wine mapped
-    /// it shared.
+    /// Wine's own memory: a memfd or `/dev/shm` mapping the client runs in under Proton, not a file on disk. It
+    /// belongs to the client process and is gone when it closes, so it may be written even when mapped shared.
     pub scratch: bool,
 }
 
 impl Region {
-    /// A store here may be written: private memory of the client, or Wine's memfd memory.
+    /// A store here may be written. A shared mapping of a file on disk is only read (the write would reach the file);
+    /// Wine's own shared memory is written; an `r--p` page is never written, the kernel refuses it.
     pub fn writable(&self) -> bool {
-        self.private || self.scratch
+        match self.perm {
+            "rw-p" => true,
+            "rw-s" => self.scratch,
+            _ => false,
+        }
     }
 
     /// `0x7f…-0x7f… rw-p /games/_forever_/Wow.exe`, for `launcher.log`.
     pub fn label(&self) -> String {
-        let perm = if self.private { 'p' } else { 's' };
         if self.name.is_empty() {
-            format!("{:#x}-{:#x} rw-{perm}", self.lo, self.hi)
+            format!("{:#x}-{:#x} {}", self.lo, self.hi, self.perm)
         } else {
-            format!("{:#x}-{:#x} rw-{perm} {}", self.lo, self.hi, self.name)
+            format!("{:#x}-{:#x} {} {}", self.lo, self.hi, self.perm, self.name)
         }
     }
 }
 
 /// Access to another process's memory.
 pub trait Memory {
-    /// Every writable region, file-backed ones included.
+    /// Every region a store can sit in: writable memory (file-backed ones included) and private read-only pages,
+    /// which are reported but never written.
     fn regions(&self) -> Vec<Region>;
     fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>>;
     fn write(&self, addr: u64, data: &[u8]) -> bool;
@@ -161,6 +164,16 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
 /// real table away.
 fn key_shaped(key: &[u8]) -> bool {
     key.iter().any(|b| *b != 0) && !key.iter().all(|b| (0x20..0x7f).contains(b))
+}
+
+/// What `patch_all` did with the stores a scan found. `patched` holds every store that is verified to carry the
+/// server's key now (read back entry by entry); `failed` holds every store that was found but not written, with the
+/// reason (`write_refused`, `verify_failed`, `memory_changed`). Reporting the second list is what keeps a client that
+/// silently kept Blizzard's key (`verify_failed`) from being counted as patched.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PatchReport {
+    pub patched: Vec<u64>,
+    pub failed: Vec<(u64, String)>,
 }
 
 impl Patcher {
@@ -299,42 +312,49 @@ impl Patcher {
         Err(t("memory_changed").into())
     }
 
-    /// Patches every store that still holds a Blizzard key and returns the one to watch from now on. The client can
+    /// Patches every store that still holds a Blizzard key and reports what happened to each one. The client can
     /// keep more than one array (a second copy of the table, or a second install in the same process); every one of
     /// them passed the table check, so writing all of them is safe and beats leaving the client without the key. A
-    /// store in a mapping of a file on disk is left alone: the write would reach the file behind it.
-    fn patch_all(&self, mem: &dyn Memory, stores: &[Found]) -> Result<u64, String> {
-        let mut watched = None;
-        let mut failure = None;
+    /// store in a mapping of a file on disk is left alone: the write would reach the file behind it. A store that
+    /// was found but could not be written - refused by the mapping, or not holding the server key after the write - is
+    /// reported instead of being counted as patched: the client would otherwise still send Blizzard's key.
+    fn patch_all(&self, mem: &dyn Memory, stores: &[Found]) -> PatchReport {
+        let mut report = PatchReport::default();
         for f in stores.iter().filter(|f| f.region.writable()) {
             if f.state == State::Patched {
-                watched.get_or_insert(f.array);
+                report.patched.push(f.array);
                 continue;
             }
             match self.patch(mem, f.array) {
-                Ok(()) => {
-                    watched.get_or_insert(f.array);
-                }
-                Err(e) => failure = Some(e),
+                Ok(()) => report.patched.push(f.array),
+                Err(e) => report.failed.push((f.array, e)),
             }
         }
-        match watched {
-            Some(array) => Ok(array),
-            None => Err(failure.unwrap_or_else(|| t("memory_changed").into())),
-        }
+        report
+    }
+
+    /// One pass over every region, without watching: Windows calls this while the client is still suspended, so a
+    /// key table the client's image already carries is replaced before its first instruction. Returns whether a
+    /// store was written.
+    #[cfg(windows)]
+    pub fn patch_now(&self, mem: &dyn Memory) -> bool {
+        let stores = self.scan(mem);
+        !self.patch_all(mem, &stores).patched.is_empty()
     }
 
     /// Watches the client until it closes. `switch` may return a better process (Linux: the Wine launcher process
     /// is found before the real game process).
     pub fn watch(&self, mut mem: Box<dyn Memory>, mut switch: impl FnMut(&dyn Memory) -> Option<Box<dyn Memory>>,
                  mut emit: impl FnMut(Event)) {
-        // the store found last: re-read every pass, because the client rebuilds it at every login
-        let mut store: Option<u64> = None;
+        // every store patched last: re-read every pass, because the client rebuilds them at every login
+        let mut stores: Vec<u64> = Vec::new();
+        // a store that fails every pass is logged once, not once per scan (the loop runs four times a second)
+        let mut said_failed: HashSet<u64> = HashSet::new();
         let mut last_switch = Instant::now();
         let started = Instant::now();
         let mut said_waiting = false;
         let mut said_missing = false;
-        let mut said_shared = false;
+        let mut said_unwritable = false;
         // the broad pass over every writable region is expensive, the fast one is not: two fast passes first
         let mut broad = false;
         let mut hot_passes = 0u32;
@@ -347,25 +367,43 @@ impl Patcher {
                 emit(Event::Closed);
                 return;
             }
-            if let Some(array) = store {
-                match self.state(mem.as_ref(), array) {
-                    // the client rebuilt or cleared the entry: patch it again as soon as it is back, not seconds
-                    // later - the world server waits only Network.EnterEncryptedModeDelay (1.5 s) after the login
-                    State::Patched => std::thread::sleep(SCAN_PAUSE),
-                    State::Original => match self.patch(mem.as_ref(), array) {
-                        Ok(()) => {
-                            emit(Event::Log(t("key_restored").into()));
-                            emit(Event::Ready);
+            if !stores.is_empty() {
+                // every store is watched, not the first one: a client that rebuilt only one of two arrays must not
+                // keep the other one with Blizzard's key
+                let mut alive: Vec<u64> = Vec::with_capacity(stores.len());
+                for array in stores.drain(..) {
+                    match self.state(mem.as_ref(), array) {
+                        // the client rebuilt or cleared the entry: patch it again as soon as it is back, not seconds
+                        // later - the world server waits only Network.EnterEncryptedModeDelay (1.5 s) after the login
+                        State::Patched => {
+                            said_failed.remove(&array);
+                            alive.push(array);
                         }
-                        Err(e) => {
-                            emit(Event::Log(tf("key_write_error", &[&e])));
-                            store = None;
+                        State::Original => match self.patch(mem.as_ref(), array) {
+                            Ok(()) => {
+                                said_failed.remove(&array);
+                                emit(Event::Log(t("key_restored").into()));
+                                emit(Event::Ready);
+                                alive.push(array);
+                            }
+                            Err(e) => {
+                                if said_failed.insert(array) {
+                                    emit(Event::Log(tf("key_write_error", &[&e])));
+                                }
+                            }
+                        },
+                        // gone: a rebuilt client frees its old store, the next scan finds the new one
+                        State::Invalid => {
+                            said_failed.remove(&array);
                         }
-                    },
-                    State::Invalid => {
-                        emit(Event::Log(t("key_store_freed").into()));
-                        store = None;
                     }
+                }
+                if alive.is_empty() {
+                    emit(Event::Log(t("key_store_freed").into()));
+                }
+                stores = alive;
+                if !stores.is_empty() {
+                    std::thread::sleep(SCAN_PAUSE);
                 }
                 continue;
             }
@@ -376,8 +414,8 @@ impl Patcher {
                     mem = other;
                 }
             }
-            let stores = if broad { self.scan(mem.as_ref()) } else { self.scan_hot(mem.as_ref()) };
-            if stores.is_empty() {
+            let found = if broad { self.scan(mem.as_ref()) } else { self.scan_hot(mem.as_ref()) };
+            if found.is_empty() {
                 hot_passes += 1;
                 if !broad && hot_passes >= 2 {
                     broad = true;
@@ -394,31 +432,47 @@ impl Patcher {
                 std::thread::sleep(if started.elapsed() > IDLE_AFTER { SCAN_PAUSE_IDLE } else { SCAN_PAUSE });
                 continue;
             }
-            let (writable, read_only): (Vec<Found>, Vec<Found>) = stores.into_iter().partition(|f| f.region.writable());
-            if !read_only.is_empty() && !said_shared {
-                for f in &read_only {
-                    emit(Event::Log(tf("key_store_shared", &[&f.whereabouts()])));
+            let (writable, unwritable): (Vec<Found>, Vec<Found>) = found.into_iter().partition(|f| f.region.writable());
+            if !unwritable.is_empty() && !said_unwritable {
+                for f in &unwritable {
+                    let key = if f.region.perm == "r--p" { "key_store_readonly" } else { "key_store_shared" };
+                    emit(Event::Log(tf(key, &[&f.whereabouts()])));
                 }
-                said_shared = true;
+                said_unwritable = true;
             }
             if writable.is_empty() {
                 std::thread::sleep(SCAN_PAUSE);
                 continue;
             }
-            match self.patch_all(mem.as_ref(), &writable) {
-                Ok(array) => {
-                    for f in &writable {
-                        emit(Event::Log(tf("key_store_at", &[&f.whereabouts()])));
-                    }
-                    emit(Event::Log(tf("key_written", &[&self.group])));
-                    if writable.len() > 1 {
-                        emit(Event::Log(tf("many_key_stores_patched", &[&writable.len()])));
-                    }
-                    emit(Event::Ready);
-                    store = Some(array);
-                }
-                Err(e) => emit(Event::Log(tf("key_write_retry", &[&e]))),
+            let report = self.patch_all(mem.as_ref(), &writable);
+            for f in writable.iter().filter(|f| report.patched.contains(&f.array)) {
+                emit(Event::Log(tf("key_store_at", &[&f.whereabouts()])));
             }
+            // a store that was found but not written is reported, not counted as patched - once per store, not
+            // once per scan: the loop runs four times a second. A store that was already reported is not reported
+            // again until it is written (the `State::Patched`/`Ok` arms clear it) or the memory goes away.
+            let mut fresh = false;
+            for (array, why) in &report.failed {
+                if said_failed.insert(*array) {
+                    emit(Event::Log(tf("key_write_failed_at", &[&format!("{array:#x}"), why])));
+                    fresh = true;
+                }
+            }
+            if report.patched.is_empty() {
+                if fresh {
+                    // writable is never empty here, so `failed` holds the reason of at least one store
+                    let why = report.failed.first().map(|(_, e)| e.clone()).unwrap_or_default();
+                    emit(Event::Log(tf("key_write_retry", &[&why])));
+                }
+                std::thread::sleep(SCAN_PAUSE);
+                continue;
+            }
+            emit(Event::Log(tf("key_written", &[&self.group])));
+            if report.patched.len() > 1 {
+                emit(Event::Log(tf("many_key_stores_patched", &[&report.patched.len()])));
+            }
+            emit(Event::Ready);
+            stores = report.patched;
         }
     }
 }
@@ -433,8 +487,8 @@ mod tests {
     /// A fake client: byte `i` at `BASE + i`, and the regions it is made of.
     struct Heap {
         data: RefCell<Vec<u8>>,
-        /// (lo, hi, private, name) as byte offsets into `data`
-        regions: Vec<(usize, usize, bool, &'static str)>,
+        /// (lo, hi, private, read_only, name) as byte offsets into `data`
+        regions: Vec<(usize, usize, bool, bool, &'static str)>,
     }
 
     fn write_store(data: &mut [u8], offset: usize, keys: &[[u8; 32]]) {
@@ -463,11 +517,15 @@ mod tests {
             for offset in [0x100usize, 0x800] {
                 write_store(&mut data, offset, keys);
             }
-            Self { data: RefCell::new(data), regions: vec![(0, 0x1000, true, "")] }
+            Self { data: RefCell::new(data), regions: vec![(0, 0x1000, true, false, "")] }
         }
 
         /// One store at `offset`, in the given regions.
-        fn with_store_in(keys: &[[u8; 32]], offset: usize, regions: Vec<(usize, usize, bool, &'static str)>) -> Self {
+        fn with_store_in(
+            keys: &[[u8; 32]],
+            offset: usize,
+            regions: Vec<(usize, usize, bool, bool, &'static str)>,
+        ) -> Self {
             let mut data = vec![0u8; 0x1000];
             write_store(&mut data, offset, keys);
             Self { data: RefCell::new(data), regions }
@@ -478,13 +536,19 @@ mod tests {
         fn regions(&self) -> Vec<Region> {
             self.regions
                 .iter()
-                .map(|(lo, hi, private, name)| {
+                .map(|(lo, hi, private, read_only, name)| {
                     // the memfd Wine maps for the client: not on disk, so not part of the slow pass
                     let memfd = name.contains("memfd");
                     Region {
                         lo: BASE + *lo as u64,
                         hi: BASE + *hi as u64,
-                        private: *private,
+                        perm: if *read_only {
+                            "r--p"
+                        } else if *private {
+                            "rw-p"
+                        } else {
+                            "rw-s"
+                        },
                         name: name.to_string(),
                         backed: name.starts_with('/') && !memfd,
                         scratch: memfd,
@@ -542,8 +606,9 @@ mod tests {
         assert_eq!(stores.len(), 2, "{stores:?}");
         assert!(stores.iter().all(|f| !f.by_structure), "{stores:?}");
 
-        let watched = p.patch_all(&heap, &stores).unwrap();
-        assert_eq!(watched, BASE + 0x100);
+        let report = p.patch_all(&heap, &stores);
+        assert_eq!(report.patched, vec![BASE + 0x100, BASE + 0x800], "{report:?}");
+        assert!(report.failed.is_empty(), "{report:?}");
 
         let after = p.scan(&heap);
         assert_eq!(after.len(), 2, "{after:?}");
@@ -561,7 +626,9 @@ mod tests {
         assert!(stores.iter().all(|f| f.by_structure), "{stores:?}");
         assert!(stores.iter().all(|f| f.state == State::Original), "{stores:?}");
 
-        p.patch_all(&heap, &stores).unwrap();
+        let report = p.patch_all(&heap, &stores);
+        assert_eq!(report.patched.len(), 2, "{report:?}");
+        assert!(report.failed.is_empty(), "{report:?}");
         let after = p.scan(&heap);
         assert!(after.iter().all(|f| f.state == State::Patched), "{after:?}");
     }
@@ -573,13 +640,15 @@ mod tests {
         let p = patcher("CD");
         let mut data = vec![0u8; 0x1000];
         write_store_with_junk_bytes(&mut data, 0x100, &new_keys(0x80), 0x07);
-        let heap = Heap { data: RefCell::new(data), regions: vec![(0, 0x1000, true, "")] };
+        let heap = Heap { data: RefCell::new(data), regions: vec![(0, 0x1000, true, false, "")] };
 
         let stores = p.scan(&heap);
         assert_eq!(stores.len(), 1, "{stores:?}");
         assert_eq!(stores[0].state, State::Original, "{stores:?}");
 
-        p.patch_all(&heap, &stores).unwrap();
+        let report = p.patch_all(&heap, &stores);
+        assert_eq!(report.patched.len(), 1, "{report:?}");
+        assert!(report.failed.is_empty(), "{report:?}");
         assert_eq!(p.scan(&heap)[0].state, State::Patched);
     }
 
@@ -592,14 +661,15 @@ mod tests {
         let mut data = vec![0u8; 0x1000];
         write_store(&mut data, 0x100, &shipped_keys());
         write_store(&mut data, 0x800, &keys);
-        let heap = Heap { data: RefCell::new(data), regions: vec![(0, 0x1000, true, "")] };
+        let heap = Heap { data: RefCell::new(data), regions: vec![(0, 0x1000, true, false, "")] };
 
         let stores = p.scan(&heap);
         assert_eq!(stores.len(), 2, "{stores:?}");
         assert!(!stores[0].by_structure && stores[0].array == BASE + 0x100, "{stores:?}");
         assert!(stores[1].by_structure && stores[1].array == BASE + 0x800, "{stores:?}");
 
-        p.patch_all(&heap, &stores).unwrap();
+        let report = p.patch_all(&heap, &stores);
+        assert_eq!(report.patched.len(), 2, "{report:?}");
         let after = p.scan(&heap);
         assert!(after.iter().all(|f| f.state == State::Patched), "{after:?}");
     }
@@ -607,7 +677,7 @@ mod tests {
     #[test]
     fn the_fast_pass_finds_a_store_on_the_heap() {
         let p = patcher("CD");
-        let heap = Heap::with_store_in(&new_keys(0x80), 0x100, vec![(0, 0x1000, true, "")]);
+        let heap = Heap::with_store_in(&new_keys(0x80), 0x100, vec![(0, 0x1000, true, false, "")]);
         assert_eq!(p.scan_hot(&heap).len(), 1);
     }
 
@@ -615,7 +685,7 @@ mod tests {
     fn the_fast_pass_skips_a_mapping_of_a_file_on_disk() {
         // the client's own data section: read by the broad pass, not by the fast one
         let p = patcher("CD");
-        let heap = Heap::with_store_in(&new_keys(0x80), 0x100, vec![(0, 0x1000, true, "/games/_forever_/Wow.exe")]);
+        let heap = Heap::with_store_in(&new_keys(0x80), 0x100, vec![(0, 0x1000, true, false, "/games/_forever_/Wow.exe")]);
         assert!(p.scan_hot(&heap).is_empty(), "the fast pass must stay off file-backed mappings");
         assert_eq!(p.scan(&heap).len(), 1);
     }
@@ -623,13 +693,15 @@ mod tests {
     #[test]
     fn scans_a_file_backed_region_too() {
         let p = patcher("CD");
-        let heap = Heap::with_store_in(&new_keys(0x80), 0x100, vec![(0, 0x1000, true, "/games/_forever_/Wow.exe")]);
+        let heap = Heap::with_store_in(&new_keys(0x80), 0x100, vec![(0, 0x1000, true, false, "/games/_forever_/Wow.exe")]);
         let stores = p.scan(&heap);
         assert_eq!(stores.len(), 1, "{stores:?}");
         assert_eq!(stores[0].region.name, "/games/_forever_/Wow.exe", "{stores:?}");
         assert!(stores[0].whereabouts().contains("rw-p /games/_forever_/Wow.exe"), "{}", stores[0].whereabouts());
 
-        p.patch_all(&heap, &stores).unwrap();
+        let report = p.patch_all(&heap, &stores);
+        assert_eq!(report.patched.len(), 1, "{report:?}");
+        assert!(report.failed.is_empty(), "{report:?}");
         assert_eq!(p.scan(&heap)[0].state, State::Patched);
     }
 
@@ -641,14 +713,16 @@ mod tests {
         let heap = Heap::with_store_in(
             &new_keys(0x80),
             0x100,
-            vec![(0, 0x1000, false, "/memfd:wine_anonymous (deleted)")],
+            vec![(0, 0x1000, false, false, "/memfd:wine_anonymous (deleted)")],
         );
 
         let stores = p.scan_hot(&heap);
         assert_eq!(stores.len(), 1, "the fast pass has to read Wine's own memory: {stores:?}");
         assert!(stores[0].region.writable(), "Wine's memfd may be written: {stores:?}");
 
-        p.patch_all(&heap, &stores).unwrap();
+        let report = p.patch_all(&heap, &stores);
+        assert_eq!(report.patched.len(), 1, "{report:?}");
+        assert!(report.failed.is_empty(), "{report:?}");
         assert_eq!(p.scan_hot(&heap)[0].state, State::Patched);
     }
 
@@ -659,18 +733,46 @@ mod tests {
         let heap = Heap::with_store_in(
             &new_keys(0x80),
             0x980,
-            vec![(0, 0x900, true, "[heap]"), (0x900, 0x1000, false, "/dev/shm/wine-heap")],
+            vec![
+                (0, 0x900, true, false, "[heap]"),
+                (0x900, 0x1000, false, false, "/games/_forever_/Wow.exe"),
+            ],
         );
 
         let stores = p.scan(&heap);
         assert_eq!(stores.len(), 1, "{stores:?}");
-        assert!(!stores[0].region.private, "{stores:?}");
+        assert_eq!(stores[0].region.perm, "rw-s", "{stores:?}");
         assert!(!stores[0].region.writable(), "{stores:?}");
         assert!(stores[0].whereabouts().contains("rw-s "), "{}", stores[0].whereabouts());
 
-        assert!(p.patch_all(&heap, &stores).is_err(), "nothing to write");
+        let report = p.patch_all(&heap, &stores);
+        assert!(report.patched.is_empty(), "nothing to write: {report:?}");
+        assert!(report.failed.is_empty(), "{report:?}");
         let after = p.scan(&heap);
         assert_eq!(after[0].state, State::Original, "the file-backed mapping must stay untouched");
+    }
+
+    #[test]
+    fn a_read_only_page_is_reported_but_not_written() {
+        // an r--p page on Linux: the store is found and reported, but every write to it is refused
+        let p = patcher("9A");
+        let mut data = vec![0u8; 0x1000];
+        write_store(&mut data, 0x100, &new_keys(0x80));
+        let heap = Heap {
+            data: RefCell::new(data),
+            regions: vec![(0, 0x1000, true, true, "/games/_forever_/Wow.exe")],
+        };
+
+        let stores = p.scan(&heap);
+        assert_eq!(stores.len(), 1, "{stores:?}");
+        assert_eq!(stores[0].region.perm, "r--p", "{stores:?}");
+        assert!(!stores[0].region.writable(), "{stores:?}");
+        assert!(stores[0].whereabouts().contains("r--p "), "{}", stores[0].whereabouts());
+
+        let report = p.patch_all(&heap, &stores);
+        assert!(report.patched.is_empty(), "{report:?}");
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!(p.scan(&heap)[0].state, State::Original);
     }
 
     #[test]
@@ -683,13 +785,14 @@ mod tests {
         write_store(&mut data, offset, &new_keys(0x80));
         let heap = Heap {
             data: RefCell::new(data),
-            regions: vec![(0, size, false, "/memfd:wine_anonymous (deleted)")],
+            regions: vec![(0, size, false, false, "/memfd:wine_anonymous (deleted)")],
         };
 
         let stores = p.scan_hot(&heap);
         assert_eq!(stores.len(), 1, "{stores:?}");
         assert_eq!(stores[0].array, BASE + offset as u64, "{stores:?}");
-        p.patch_all(&heap, &stores).unwrap();
+        let report = p.patch_all(&heap, &stores);
+        assert_eq!(report.patched.len(), 1, "{report:?}");
         assert_eq!(p.scan_hot(&heap)[0].state, State::Patched);
     }
 
@@ -698,7 +801,7 @@ mod tests {
         // a heap full of the number 1: the marker alone must never be taken for the table
         let p = patcher("CD");
         let data: Vec<u8> = 1u32.to_le_bytes().repeat(0x1000 / 4);
-        let heap = Heap { data: RefCell::new(data), regions: vec![(0, 0x1000, true, "")] };
+        let heap = Heap { data: RefCell::new(data), regions: vec![(0, 0x1000, true, false, "")] };
         assert!(p.scan(&heap).is_empty());
     }
 }

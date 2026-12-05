@@ -142,6 +142,9 @@ const MESSAGES: &[(&str, Texts)] = &[
     ("many_key_stores_patched", ["{} magasins de clés, tous corrigés", "{} key stores, all patched", "{} almacenes de claves, todos corregidos", "{} repositórios de chaves, todos corrigidos"]),
     ("key_store_at", ["magasin de clés à {}", "key store at {}", "almacén de claves en {}", "repositório de chaves em {}"]),
     ("key_store_shared", ["magasin de clés dans une zone partagée, non écrit : {}", "key store in a shared mapping, not written: {}", "almacén de claves en una zona compartida, sin escribir: {}", "repositório de chaves numa zona partilhada, não gravado: {}"]),
+    ("key_store_readonly", ["magasin de clés dans une page en lecture seule, non écrit : {}", "key store in a read-only page, not written: {}", "almacén de claves en una página de solo lectura, sin escribir: {}", "repositório de chaves numa página só de leitura, não gravado: {}"]),
+    ("key_write_failed_at", ["clé non écrite à {} : {}", "key not written at {}: {}", "clave no escrita en {}: {}", "chave não gravada em {}: {}"]),
+    ("no_game_account", ["le serveur n'a indiqué aucun compte de jeu", "the server named no game account", "el servidor no indicó ninguna cuenta de juego", "o servidor não indicou nenhuma conta de jogo"]),
 ];
 
 #[cfg(test)]

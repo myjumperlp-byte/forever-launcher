@@ -330,12 +330,13 @@ async fn start(app: &AppHandle, settings: Settings) -> Result<(), String> {
     emit(app, "step", t("step_preparing"));
     let s = settings.clone();
     let renewed = tokio::task::spawn_blocking(move || -> Result<bool, String> {
-        // the game account the login answer names: "WoW1" only when the server does not list one
+        // the game account the login answer names. Guessing "WoW1" when the server lists none only turned that into
+        // a disconnect after the realm, so a missing account is an error the player can act on instead
         let account = login
             .game_accounts
             .first()
             .map(|a| a.name.clone())
-            .unwrap_or_else(|| "WoW1".into());
+            .ok_or_else(|| t("no_game_account").to_string())?;
         // macOS blocks the game's connections to the server's private address (Local Network privacy, no packet
         // leaves the machine); loopback is always allowed, so the client connects there and the launcher relays
         #[cfg(target_os = "macos")]
@@ -411,6 +412,8 @@ async fn launch(app: &AppHandle, settings: Settings) -> Result<(), String> {
     }
     let patcher = patcher::Patcher::new(&settings.server.public_key, settings.server.region_group)?;
     let mut child = game::spawn(&settings)?;
+    #[cfg(windows)]
+    let mut suspended = SuspendedClient::new(child.id());
     #[cfg(target_os = "linux")]
     let session = settings.clone();
     let app = app.clone();
@@ -423,6 +426,18 @@ async fn launch(app: &AppHandle, settings: Settings) -> Result<(), String> {
         let first = wait_for_client(child_pid);
         match first {
             Some(mem) => {
+                #[cfg(windows)]
+                {
+                    // the client is still suspended: its image is mapped, so a key table it ships is patched before
+                    // the first instruction. Then it runs; the watcher below takes over for a store it builds later
+                    let early = patcher.patch_now(&mem);
+                    suspended.resume();
+                    log_line(if early {
+                        "patcher: key written before the client started"
+                    } else {
+                        "patcher: no key store in the image, patching after start"
+                    });
+                }
                 emit(&app, "running", t("running"));
                 patcher.watch(
                     Box::new(mem),
@@ -459,6 +474,32 @@ fn end_session(settings: &Settings, pgid: u32) {
     std::thread::sleep(Duration::from_millis(500));
     let _ = std::process::Command::new("kill").args(["-KILL", &group]).status();
     system::wineserver_kill(&settings.linux.prefix);
+}
+
+/// The client `game::spawn` started suspended. Dropping this resumes it, so no early return (or panic) can leave
+/// the game frozen before its first instruction.
+#[cfg(windows)]
+struct SuspendedClient(Option<u32>);
+
+#[cfg(windows)]
+impl SuspendedClient {
+    fn new(pid: u32) -> Self {
+        Self(Some(pid))
+    }
+
+    fn resume(&mut self) {
+        if let Some(pid) = self.0.take() {
+            let threads = patcher::resume(pid);
+            log_line(format!("game: resumed ({threads} thread(s))"));
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SuspendedClient {
+    fn drop(&mut self) {
+        self.resume();
+    }
 }
 
 #[cfg(not(target_os = "macos"))]

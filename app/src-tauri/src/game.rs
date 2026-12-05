@@ -247,9 +247,15 @@ pub fn write_launch_options(settings: &Settings, portal: &str, ticket: &str, gam
 
 #[cfg(windows)]
 pub fn spawn(settings: &Settings) -> Result<Child, String> {
+    use std::os::windows::process::CommandExt;
+    // CREATE_SUSPENDED: the image - and any key table the client ships in it - is mapped before the first
+    // instruction runs, so the patcher writes the server key before the client can read Blizzard's. lib.rs resumes
+    // the client once that pass ran (and resumes it on any early return, so it can never stay frozen).
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
     Command::new(settings.exe())
         .args(["-launcherlogin", "-config", WTF_NAME])
         .current_dir(&settings.game_dir)
+        .creation_flags(CREATE_SUSPENDED)
         .spawn()
         .map_err(|e| tf("launch_failed", &[&crate::config::LIVE_EXE, &e]))
 }

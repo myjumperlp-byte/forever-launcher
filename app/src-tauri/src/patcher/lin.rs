@@ -30,8 +30,9 @@ impl ProcessMemory {
 
 /// A line of `/proc/<pid>/maps` as a region to scan. Everything the client can write is read: the anonymous heap, the
 /// writable data sections of its own mappings and shared ones, because the key store need not sit on the heap.
-/// Write-protected pages are skipped (the client writes its key there) and so are the kernel pages (`[vvar]`,
-/// `[vdso]`), which hold no client data.
+/// A private read-only page (`r--p`) is read too, so that a store there is reported rather than silently missed; it is
+/// never written, the kernel refuses that. Executable and kernel pages (`r-xp`, `[vvar]`, `[vdso]`) hold no client
+/// data and are skipped.
 ///
 /// Wine is the reason this is not just inode 0: under Wine/Proton the client's memory - the key store included - is a
 /// memfd mapping (`/memfd:wine_anonymous`, or an unnamed mapping whose inode is not 0). It has no file on disk, so it
@@ -45,16 +46,30 @@ fn region_from_maps_line(line: &str) -> Option<Region> {
     let _dev = f.next()?;
     let inode = f.next()?;
     let name = f.next().unwrap_or("");
-    if !perms.starts_with("rw") || name.starts_with("[v") {
+    // `r--p` is a read-only page of the client: a store there is reported, the write refused. `r-xp`, `r--s` and
+    // the kernel pages hold no client table and are skipped.
+    let perm = match perms {
+        "r--p" => "r--p",
+        p if p.starts_with("rw") => {
+            if p.ends_with('p') {
+                "rw-p"
+            } else {
+                "rw-s"
+            }
+        }
+        _ => return None,
+    };
+    if name.starts_with("[v") {
         return None;
     }
     let (lo, hi) = range.split_once('-')?;
-    // Wine's own memory: a memfd by name, or an unnamed mapping with an inode of its own ("mapped, no file")
-    let scratch = if name.is_empty() { inode != "0" } else { name.contains("memfd") };
+    // Wine's own memory: a memfd by name, its heap file in /dev/shm, or an unnamed mapping with an inode of its own
+    // ("mapped, no file")
+    let scratch = if name.is_empty() { inode != "0" } else { name.contains("memfd") || name.contains("/dev/shm/") };
     Some(Region {
         lo: u64::from_str_radix(lo, 16).ok()?,
         hi: u64::from_str_radix(hi, 16).ok()?,
-        private: perms.ends_with('p'),
+        perm,
         name: name.to_string(),
         // inode 0 is anonymous memory (the heap); anything else is mapped from something, a file or a memfd
         backed: inode != "0" && !scratch,
@@ -165,9 +180,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn takes_every_writable_region_of_the_client() {
+    fn takes_every_region_a_store_can_sit_in() {
         let heap = region_from_maps_line("7f2c2c000000-7f2c2c021000 rw-p 00000000 00:00 0                          [heap]").unwrap();
-        assert!(heap.private);
+        assert_eq!((heap.perm, heap.writable()), ("rw-p", true));
         assert!(!heap.backed, "the heap is anonymous memory");
         assert_eq!((heap.lo, heap.hi, heap.name.as_str()), (0x7f2c2c000000, 0x7f2c2c021000, "[heap]"));
         assert_eq!(heap.label(), "0x7f2c2c000000-0x7f2c2c021000 rw-p [heap]");
@@ -177,19 +192,27 @@ mod tests {
             "7b4000010000-7b4000030000 rw-p 0002f000 00:2f 1234567                    /games/_forever_/Wow.exe",
         )
         .unwrap();
-        assert!(data.private);
+        assert_eq!(data.perm, "rw-p");
         assert!(data.backed, "a mapping of a file on disk is not part of the fast pass");
         assert!(!data.scratch);
         assert_eq!(data.name, "/games/_forever_/Wow.exe");
 
         // shared and mapped from a file on disk: read, never written
         let shared = region_from_maps_line(
+            "7f2c2d000000-7f2c2d100000 rw-s 00000000 00:01 987                        /games/_forever_/Wow.exe",
+        )
+        .unwrap();
+        assert_eq!(shared.perm, "rw-s");
+        assert!(!shared.writable(), "writing it would reach the file behind it");
+        assert!(shared.label().contains("rw-s"), "{}", shared.label());
+
+        // Wine's heap file in /dev/shm: Wine's own memory, so it is written even when mapped shared
+        let shm = region_from_maps_line(
             "7f2c2d000000-7f2c2d100000 rw-s 00000000 00:01 987                        /dev/shm/wine-heap",
         )
         .unwrap();
-        assert!(!shared.private);
-        assert!(!shared.writable(), "writing it would reach the file behind it");
-        assert!(shared.label().contains("rw-s"), "{}", shared.label());
+        assert!(shm.scratch);
+        assert!(shm.writable());
 
         // Wine's memfd: the client's own memory under Proton, where the key store sits. Not on disk, so it is part
         // of the fast pass and may be written even when Wine mapped it shared.
@@ -198,7 +221,7 @@ mod tests {
         )
         .unwrap();
         assert!(memfd.scratch);
-        assert!(!memfd.private);
+        assert_eq!(memfd.perm, "rw-s");
         assert!(!memfd.backed, "a memfd has no file on disk: it belongs to the fast pass");
         assert!(memfd.writable());
 
@@ -208,8 +231,14 @@ mod tests {
         assert!(!unnamed.backed);
         assert!(unnamed.writable());
 
-        // read-only pages cannot hold a key the client writes
-        assert!(region_from_maps_line("7b4000000000-7b4000010000 r--p 00000000 00:2f 1234567 /games/_forever_/Wow.exe").is_none());
+        // a read-only page of the client: read, so a store there is reported, but never written
+        let read_only = region_from_maps_line("7b4000000000-7b4000010000 r--p 00000000 00:2f 1234567 /games/_forever_/Wow.exe")
+            .unwrap();
+        assert_eq!(read_only.perm, "r--p");
+        assert!(!read_only.writable(), "a r--p page is never written");
+        assert!(read_only.label().contains("r--p "), "{}", read_only.label());
+        // executable pages are skipped
+        assert!(region_from_maps_line("7b4000000000-7b4000010000 r-xp 00000000 00:2f 1234567 /games/_forever_/Wow.exe").is_none());
         // kernel pages carry no client data
         assert!(region_from_maps_line("7ffd00000000-7ffd00001000 rw-p 00000000 00:00 0 [vvar]").is_none());
         assert!(region_from_maps_line("7ffd00001000-7ffd00002000 rw-p 00000000 00:00 0 [vdso]").is_none());

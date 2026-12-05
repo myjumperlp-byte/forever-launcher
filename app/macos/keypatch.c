@@ -229,7 +229,9 @@ static void *watch(void *arg) {
         if (store) {
             switch (state_of(store)) {
             case PATCHED:
-                sleep(2);
+                // the client rebuilds the store at every login: re-read it quickly, not seconds later (the world
+                // server waits only Network.EnterEncryptedModeDelay after the login)
+                usleep(200 * 1000);
                 break;
             case ORIGINAL:
                 if (patch(store)) {
@@ -249,7 +251,8 @@ static void *watch(void *arg) {
         mach_vm_address_t found[4];
         // the exact table is cheap to look for; the structure-only scan is the fallback after a client update
         int n = find_stores_exact(found, 4);
-        structural_mode = 0;
+        // structural_mode is sticky: once the exact keys stopped matching (a client update), the structural scan stays
+        // the mode to use, instead of waiting five more seconds whenever the client rebuilds its store
         if (n == 0 && ++slow >= STRUCTURAL_EVERY * 2) {
             slow = 0;
             n = find_stores_structural(found, 4);

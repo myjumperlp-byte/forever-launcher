@@ -54,18 +54,20 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           Invoke-WebRequest -OutFile setup.exe "https://github.com/myjumperlp-byte/forever-launcher/releases/download/v1.4.7/Legacy-of-Azeroth-Setup-Windows-x64.exe"
-          # the silent NSIS install may start the launcher itself, so it is not waited for forever: the installed
-          # binary is started once below, with its own log read
+          # a downloaded file carries Mark-of-the-Web: without this the silent installer waits on a SmartScreen
+          # decision nobody can click in this session (the first smoke hung exactly there)
+          Unblock-File setup.exe
           $install = Start-Process -PassThru setup.exe -ArgumentList "/S"
-          if (-not $install.WaitForExit(180000)) {
-            Write-Host "the installer did not exit within 3 min, ending it"
+          if (-not $install.WaitForExit(240000)) {
+            Write-Host "the installer did not exit within 4 min, ending it"
             Stop-Process -Id $install.Id -Force
           }
-          $dir = Join-Path $env:LOCALAPPDATA "Legacy of Azeroth"
-          Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($dir) } | Stop-Process -Force -ErrorAction SilentlyContinue
-          Write-Host "=== installed: $dir"
-          Get-ChildItem $dir
-          $exe = Get-ChildItem $dir -Filter "*.exe" | Where-Object { $_.Name -notlike "uninstall*" } | Select-Object -First 1
+          Write-Host "=== installer exit code $($install.ExitCode)"
+          Get-ChildItem $env:LOCALAPPDATA -Directory | Where-Object { $_.Name -like "*Legacy*" }
+          Get-Process | Where-Object { $_.Path -and $_.Path -like "$env:LOCALAPPDATA\*Legacy*" } | Stop-Process -Force -ErrorAction SilentlyContinue
+          $exe = Get-ChildItem -Path $env:LOCALAPPDATA -Recurse -Depth 3 -Filter "*.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like "*Legacy*" -and $_.Name -notlike "uninstall*" } | Select-Object -First 1
+          if (-not $exe) { throw "the published installer left no launcher below LOCALAPPDATA" }
           Write-Host "=== starting $($exe.FullName)"
           $p = Start-Process -PassThru $exe.FullName
           Start-Sleep -Seconds 25

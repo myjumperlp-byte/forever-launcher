@@ -175,7 +175,9 @@ pub fn write_launch_options(_settings: &Settings, portal: &str, ticket: &str, ga
     for path in LAUNCH_OPTIONS {
         unsafe {
             let mut key = HKEY::default();
-            RegCreateKeyExW(HKEY_CURRENT_USER, &HSTRING::from(path), 0, None, REG_OPTION_NON_VOLATILE, KEY_WRITE, None, &mut key, None)
+            // KEY_READ as well: the self-test below reads the value back with RegQueryValueExW, which a
+            // KEY_WRITE handle is not allowed to do (found by the Windows smoke, 1.4.7)
+            RegCreateKeyExW(HKEY_CURRENT_USER, &HSTRING::from(path), 0, None, REG_OPTION_NON_VOLATILE, KEY_WRITE | KEY_READ, None, &mut key, None)
                 .ok()
                 .map_err(|e| tf("registry", &[&e]))?;
             let set_str = |name: &str, value: &str| {

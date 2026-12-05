@@ -24,6 +24,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # the same step the release workflow runs: without it a test cannot know the client build
+      - name: Client build the realm runs
+        shell: bash
+        run: |
+          build=$(sed -e 's/#.*//' client-build.txt | tr -d '\r' | awk 'NF { print $1; exit }')
+          if [ -z "$build" ]; then
+            echo "::error::client-build.txt names no client build"; exit 1
+          fi
+          echo "FOREVER_CLIENT_BUILD=$build" >> "$GITHUB_ENV"
+
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2

@@ -935,3 +935,22 @@ mod tests {
         assert_ne!((built_in.bnet_port, built_in.rest_port, built_in.world_port), OLD_PORTS);
     }
 }
+
+/// Runs only in the Windows smoke job (`FOREVER_LIVE_TESTS=1`): session.log is JSON lines next to settings.json.
+#[cfg(test)]
+mod live {
+    use super::*;
+
+    #[test]
+    fn session_log_is_json_lines() {
+        if std::env::var_os("FOREVER_LIVE_TESTS").is_none() {
+            return;
+        }
+        session_log(&serde_json::json!({"event": "smoke", "code": 0, "seconds": 1}));
+        let text = std::fs::read_to_string(config_dir().join("session.log")).unwrap_or_default();
+        let last = text.lines().last().unwrap_or_default().to_string();
+        println!("smoke session.log: {last}");
+        let parsed: serde_json::Value = serde_json::from_str(&last).unwrap();
+        assert_eq!(parsed["event"], "smoke");
+    }
+}

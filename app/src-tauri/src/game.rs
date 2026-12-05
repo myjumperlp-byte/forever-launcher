@@ -458,3 +458,24 @@ mod wtf_tests {
         assert!(text.contains("SET gxWindow \"1\""), "{text}");
     }
 }
+
+/// Runs only in the Windows smoke job (`FOREVER_LIVE_TESTS=1`): the DPAPI self-test a real start does - the
+/// ticket is protected, written to the registry and read back decrypted, exactly as `write_launch_options` does.
+#[cfg(all(test, windows))]
+mod live {
+    #[test]
+    fn dpapi_and_registry_self_test() {
+        if std::env::var_os("FOREVER_LIVE_TESTS").is_none() {
+            return;
+        }
+        let ticket = "TC-0123456789ABCDEF0123456789ABCDEF01234567";
+        let result = super::write_launch_options(
+            &crate::config::Settings::default(),
+            "127.0.0.1:48989",
+            ticket,
+            "WoW1",
+        );
+        println!("smoke: dpapi protect -> registry -> read back -> unprotect: {result:?}");
+        assert!(result.is_ok(), "{result:?}");
+    }
+}

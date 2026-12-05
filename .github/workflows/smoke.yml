@@ -1,0 +1,78 @@
+name: Smoke (Windows)
+
+# Proves the start path on a real Windows machine, not only at compile time: the published 1.4.7 installer is
+# installed and started, and the live tests run the same 1.4.7 code against the published server. No release is
+# built or published here.
+
+on:
+  workflow_dispatch:
+
+env:
+  FOREVER_CA_CERT: ${{ vars.FOREVER_CA_CERT }}
+  FOREVER_SERVER_ADDRESS: ${{ vars.FOREVER_SERVER_ADDRESS }}
+  FOREVER_BNET_PORT: ${{ vars.FOREVER_BNET_PORT }}
+  FOREVER_REST_PORT: ${{ vars.FOREVER_REST_PORT }}
+  FOREVER_WORLD_PORT: ${{ vars.FOREVER_WORLD_PORT }}
+  FOREVER_WEBSITE: ${{ vars.FOREVER_WEBSITE }}
+  FOREVER_SERVER_NAME: ${{ vars.FOREVER_SERVER_NAME }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      FOREVER_LIVE_TESTS: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+
+      # (a) the TLS preflight against play.legacy-of-azeroth.com with the CA in the machine root store,
+      # (b) DPAPI protect -> registry -> read back -> unprotect, (c) strict gives the start up after 60 s,
+      # (d) session.log as JSON lines. The tests print their log lines (--nocapture).
+      - name: Live start path
+        working-directory: app/src-tauri
+        shell: bash
+        run: cargo test --lib -- --nocapture --test-threads=1 2>&1 | tee ../../smoke-tests.log
+
+      # the published binary itself: installed silently, started, its launcher.log read (it names the version)
+      - name: Published 1.4.7 installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Invoke-WebRequest -OutFile setup.exe "https://github.com/myjumperlp-byte/forever-launcher/releases/download/v1.4.7/Legacy-of-Azeroth-Setup-Windows-x64.exe"
+          Start-Process -Wait setup.exe -ArgumentList "/S"
+          $dir = Join-Path $env:LOCALAPPDATA "Legacy of Azeroth"
+          Write-Host "=== installed: $dir"
+          Get-ChildItem $dir
+          $exe = Get-ChildItem $dir -Filter "*.exe" | Where-Object { $_.Name -notlike "uninstall*" } | Select-Object -First 1
+          Write-Host "=== starting $($exe.FullName)"
+          $p = Start-Process -PassThru $exe.FullName
+          Start-Sleep -Seconds 25
+          if ($p.HasExited) {
+            Write-Host "=== the launcher exited on its own, exit code $($p.ExitCode)"
+          } else {
+            Write-Host "=== the launcher is still running after 25 s"
+            Stop-Process -Id $p.Id -Force
+          }
+          $cfg = Join-Path $env:APPDATA "forever-launcher-app"
+          New-Item -ItemType Directory -Force smoke-logs | Out-Null
+          Copy-Item (Join-Path $cfg "launcher.log") smoke-logs/ -ErrorAction SilentlyContinue
+          Copy-Item (Join-Path $cfg "session.log") smoke-logs/ -ErrorAction SilentlyContinue
+          Write-Host "=== launcher.log of the published 1.4.7"
+          Get-Content (Join-Path $cfg "launcher.log") -Tail 15
+          if (-not (Select-String -Quiet -Path (Join-Path $cfg "launcher.log") -Pattern "launcher: 1.4.7")) {
+            throw "the published binary did not log its version"
+          }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-logs
+          path: |
+            smoke-logs/*.log
+            smoke-tests.log
+          if-no-files-found: warn

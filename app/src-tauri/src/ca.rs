@@ -302,3 +302,52 @@ mod tests {
         assert!(not_after(&[0x30, 0x00]).is_none());
     }
 }
+
+/// Runs only in the Windows smoke job (`FOREVER_LIVE_TESTS=1`, see `.github/workflows/smoke.yml`): the real
+/// handshake against the published server, with the CA installed the way `admin_setup` installs it on a player's
+/// PC - in the machine root store, which is what the Windows client (schannel) trusts.
+#[cfg(all(test, windows))]
+mod live {
+    use super::*;
+
+    /// The server the released builds get from the GitHub repository variables.
+    fn tunnel() -> Server {
+        Server {
+            name: "Legacy of Azeroth".into(),
+            portal: "trinity.actual.battle.net".into(),
+            address: "play.legacy-of-azeroth.com".into(),
+            bnet_port: 48989,
+            rest_port: 48990,
+            world_port: 48991,
+            public_key: crate::config::STOCK_PUBLIC_KEY.into(),
+            region_group: 8,
+            website: "https://legacy-of-azeroth.com".into(),
+        }
+    }
+
+    #[test]
+    fn preflight_against_the_published_server() {
+        if std::env::var_os("FOREVER_LIVE_TESTS").is_none() {
+            return;
+        }
+        let dir = crate::config::config_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = dir.join("smoke_ca.crt");
+        std::fs::write(&ca, pem()).unwrap();
+        let added = std::process::Command::new("certutil")
+            .args(["-addstore", "-f", "Root"])
+            .arg(&ca)
+            .status();
+        println!("smoke: certutil -addstore Root: {added:?}");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let result = runtime.block_on(preflight(&tunnel()));
+        let log = std::fs::read_to_string(dir.join("launcher.log")).unwrap_or_default();
+        let tls: Vec<&str> = log.lines().filter(|l| l.contains("tls:")).collect();
+        let from = tls.len().saturating_sub(3);
+        for line in &tls[from..] {
+            println!("smoke launcher.log: {line}");
+        }
+        assert!(result.is_ok(), "preflight: {result:?}");
+        assert!(log.contains("ca sha1"), "no tls line in launcher.log");
+    }
+}

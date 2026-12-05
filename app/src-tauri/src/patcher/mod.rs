@@ -1023,3 +1023,55 @@ mod tests {
         assert_eq!(report.failed.len(), 2, "{report:?}");
     }
 }
+
+/// Runs only in the Windows smoke job (`FOREVER_LIVE_TESTS=1`): the strict rule gives a start up with a message
+/// when no key store turned up within the real 60 s login window, instead of a silent unpatched login.
+#[cfg(all(test, windows))]
+mod live {
+    use super::*;
+
+    /// A client without any key store: no writable region at all.
+    struct Empty;
+
+    impl Memory for Empty {
+        fn regions(&self) -> Vec<Region> {
+            Vec::new()
+        }
+        fn read(&self, _: u64, _: usize) -> Option<Vec<u8>> {
+            None
+        }
+        fn write(&self, _: u64, _: &[u8]) -> bool {
+            false
+        }
+        fn alive(&self) -> bool {
+            true
+        }
+        fn pid(&self) -> u32 {
+            1
+        }
+    }
+
+    #[test]
+    fn strict_gives_up_after_the_login_window() {
+        if std::env::var_os("FOREVER_LIVE_TESTS").is_none() {
+            return;
+        }
+        let patcher = Patcher::new(crate::config::STOCK_PUBLIC_KEY, 8).unwrap();
+        let started = std::time::Instant::now();
+        let mut failed = None;
+        let mut log = Vec::new();
+        patcher.watch(Box::new(Empty), |_| None, true, |e| match e {
+            Event::Failed(m) => failed = Some(m),
+            Event::Log(l) => log.push(l),
+            _ => {}
+        });
+        let seconds = started.elapsed().as_secs();
+        println!("smoke strict: gave the start up after {seconds} s: {failed:?}");
+        for line in &log {
+            println!("smoke strict log: {line}");
+        }
+        let message = failed.expect("strict did not give the start up");
+        assert!(message.contains("60"), "{message}");
+        assert!((59..=90).contains(&seconds), "{seconds} s");
+    }
+}

@@ -54,8 +54,15 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           Invoke-WebRequest -OutFile setup.exe "https://github.com/myjumperlp-byte/forever-launcher/releases/download/v1.4.7/Legacy-of-Azeroth-Setup-Windows-x64.exe"
-          Start-Process -Wait setup.exe -ArgumentList "/S"
+          # the silent NSIS install may start the launcher itself, so it is not waited for forever: the installed
+          # binary is started once below, with its own log read
+          $install = Start-Process -PassThru setup.exe -ArgumentList "/S"
+          if (-not $install.WaitForExit(180000)) {
+            Write-Host "the installer did not exit within 3 min, ending it"
+            Stop-Process -Id $install.Id -Force
+          }
           $dir = Join-Path $env:LOCALAPPDATA "Legacy of Azeroth"
+          Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($dir) } | Stop-Process -Force -ErrorAction SilentlyContinue
           Write-Host "=== installed: $dir"
           Get-ChildItem $dir
           $exe = Get-ChildItem $dir -Filter "*.exe" | Where-Object { $_.Name -notlike "uninstall*" } | Select-Object -First 1

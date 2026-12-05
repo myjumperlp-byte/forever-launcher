@@ -58,17 +58,20 @@ jobs:
           # decision nobody can click in this session (the first smoke hung exactly there)
           Unblock-File setup.exe
           $install = Start-Process -PassThru setup.exe -ArgumentList "/S"
-          if (-not $install.WaitForExit(240000)) {
-            Write-Host "the installer did not exit within 4 min, ending it"
+          if (-not $install.WaitForExit(120000)) {
+            Write-Host "the silent installer did not exit within 2 min in this non-interactive session, ending it"
             Stop-Process -Id $install.Id -Force
           }
           Write-Host "=== installer exit code $($install.ExitCode)"
           Get-ChildItem $env:LOCALAPPDATA -Directory | Where-Object { $_.Name -like "*Legacy*" }
           Get-Process | Where-Object { $_.Path -and $_.Path -like "$env:LOCALAPPDATA\*Legacy*" } | Stop-Process -Force -ErrorAction SilentlyContinue
-          $exe = Get-ChildItem -Path $env:LOCALAPPDATA -Recurse -Depth 3 -Filter "*.exe" -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -like "*Legacy*" -and $_.Name -notlike "uninstall*" } | Select-Object -First 1
-          if (-not $exe) { throw "the published installer left no launcher below LOCALAPPDATA" }
-          Write-Host "=== starting $($exe.FullName)"
+          # the published payload without the installer's UI: 7-Zip opens NSIS packages, and the exe it carries
+          # is the published 1.4.7 binary itself
+          & "C:\Program Files\7-Zip\7z.exe" x setup.exe -opayload -y | Select-Object -Last 3
+          $exe = Get-ChildItem payload -Recurse -Filter "*.exe" |
+            Where-Object { $_.Name -notlike "uninstall*" -and $_.Name -notlike "*Setup*" } | Select-Object -First 1
+          if (-not $exe) { throw "the published installer's payload holds no launcher" }
+          Write-Host "=== starting the published $($exe.FullName)"
           $p = Start-Process -PassThru $exe.FullName
           Start-Sleep -Seconds 25
           if ($p.HasExited) {

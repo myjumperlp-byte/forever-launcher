@@ -280,6 +280,8 @@ listen('game', ({ payload }) => {
   log(message);
   if (kind === 'step' || kind === 'running') setStep(message);
   if (kind === 'ready') setStep(message, 'ok');
+  // the key is in place, but a store the client kept was not written: "partly", not a success that is not there
+  if (kind === 'warn') setStep(message, 'warn');
   if (kind === 'error') setStep(message, 'err');
   if (kind === 'closed' || kind === 'error') {
     state.playing = false;

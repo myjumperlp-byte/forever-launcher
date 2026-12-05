@@ -58,6 +58,7 @@ const MESSAGES: &[(&str, Texts)] = &[
     ("local_network_reason", ["Se connecter au serveur Forever sur votre réseau local", "Connect to the Forever server on your local network", "Conectarse al servidor Forever en su red local", "Conectar-se ao servidor Forever na sua rede local"]),
     // preparation: a value that did not end up where the client reads it
     ("wtf_not_written", ["le portail n'a pas pu être écrit dans {}", "the portal could not be written to {}", "no se pudo escribir el portal en {}", "não foi possível gravar o portal em {}"]),
+    ("ticket_broken", ["ticket de connexion non relu dans le registre ({})", "login ticket could not be read back from the registry ({})", "no se pudo releer el ticket de inicio del registro ({})", "não foi possível reler o ticket de login do registo ({})"]),
     ("prefs_not_written", ["la préférence {} n'a pas été enregistrée", "preference {} was not stored", "la preferencia {} no se guardó", "a preferência {} não foi gravada"]),
     // macOS: the loopback relay the game connects to (Local Network privacy would block the server's address)
     ("relay_busy", ["{} est déjà utilisé par un autre programme", "{} is already in use by another program", "{} ya está en uso por otro programa", "{} já está em uso por outro programa"]),
@@ -145,6 +146,18 @@ const MESSAGES: &[(&str, Texts)] = &[
     ("key_store_readonly", ["magasin de clés dans une page en lecture seule, non écrit : {}", "key store in a read-only page, not written: {}", "almacén de claves en una página de solo lectura, sin escribir: {}", "repositório de chaves numa página só de leitura, não gravado: {}"]),
     ("key_write_failed_at", ["clé non écrite à {} : {}", "key not written at {}: {}", "clave no escrita en {}: {}", "chave não gravada em {}: {}"]),
     ("no_game_account", ["le serveur n'a indiqué aucun compte de jeu", "the server named no game account", "el servidor no indicó ninguna cuenta de juego", "o servidor não indicou nenhuma conta de jogo"]),
+    // preflight: the certificate the client will see, checked before the client is started
+    ("step_tls", ["Vérification du certificat du serveur…", "Checking the server certificate…", "Comprobando el certificado del servidor…", "Verificando o certificado do servidor…"]),
+    ("tls_failed", ["connexion TLS au serveur impossible : {}", "TLS connection to the server failed: {}", "conexión TLS con el servidor fallida: {}", "ligação TLS ao servidor falhou: {}"]),
+    ("cert_expiring", ["le certificat du serveur expire dans {} jour(s)", "the server certificate expires in {} day(s)", "el certificado del servidor caduca en {} día(s)", "o certificado do servidor expira em {} dia(s)"]),
+    // key store gate at the login and what a session did (session.log)
+    ("key_store_found", ["magasin de clés trouvé après {} ms", "key store found after {} ms", "almacén de claves encontrado tras {} ms", "repositório de chaves encontrado após {} ms"]),
+    ("key_store_patched", ["magasin de clés corrigé avant le login ({} thread(s) arrêté(s), {} relancé(s))", "key store patched before login ({} thread(s) stopped, {} resumed)", "almacén de claves corregido antes del inicio de sesión ({} hilo(s) detenido(s), {} reanudado(s))", "repositório de chaves corrigido antes do login ({} thread(s) parado(s), {} retomado(s))"]),
+    ("key_patch_incomplete", ["pas entièrement corrigé : {} : {}", "not fully patched: {}: {}", "no corregido del todo: {}: {}", "não corrigido por completo: {}: {}"]),
+    ("key_store_abort", ["aucun magasin de clés après {} s : démarrage annulé (strict)", "no key store after {} s: start cancelled (strict)", "sin almacén de claves tras {} s: inicio cancelado (strict)", "nenhum repositório de chaves após {} s: início cancelado (strict)"]),
+    ("session_summary", ["corrigé en {} ms, {} restauration(s), fermé après {} s", "patched in {} ms, {} restore(s), closed after {} s", "corregido en {} ms, {} restauración(es), cerrado tras {} s", "corrigido em {} ms, {} restauração(ões), fechado após {} s"]),
+    ("session_exit", ["jeu fermé (code {}) après {} s", "game closed (code {}) after {} s", "juego cerrado (código {}) tras {} s", "jogo fechado (código {}) após {} s"]),
+    ("session_closed", ["jeu fermé après {} s", "game closed after {} s", "juego cerrado tras {} s", "jogo fechado após {} s"]),
 ];
 
 #[cfg(test)]

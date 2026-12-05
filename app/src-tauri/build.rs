@@ -43,6 +43,11 @@ fn main() {
     if std::env::var_os("FOREVER_CHECK_ONLY").is_some() {
         println!("cargo:rustc-cfg=desktop");
         println!("cargo:rustc-check-cfg=cfg(desktop, mobile)");
+        // what tauri_build::build() passes instead: tauri-codegen embeds the Info.plist only for macOS
+        // builds, so the Windows cross-check must not see the host as the target
+        if let Ok(target) = std::env::var("TARGET") {
+            println!("cargo:rustc-env=TAURI_ENV_TARGET_TRIPLE={target}");
+        }
         return;
     }
     tauri_build::build()

@@ -172,6 +172,7 @@ input:focus, select:focus { outline: none; border-color: var(--blue); box-shadow
 
 .step { min-height: 20px; margin: 10px 0 0; max-width: 360px; font-size: 13px; color: rgba(255, 255, 255, 0.85); }
 .step.ok { color: var(--ok); }
+.step.warn { color: #ffcf7a; }
 .step.err { color: #ffb4b4; }
 .version { margin: 2px 0 0; font-size: 11.5px; color: var(--muted); }
 

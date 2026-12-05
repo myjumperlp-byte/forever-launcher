@@ -23,6 +23,23 @@ pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+/// The self-test of `game::ticket_read_back`: the ticket protect wrote has to come back here.
+#[cfg(windows)]
+pub fn unprotect(blob: &[u8]) -> Result<Vec<u8>, String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
+    unsafe {
+        let input = CRYPT_INTEGER_BLOB { cbData: blob.len() as u32, pbData: blob.as_ptr() as *mut u8 };
+        let entropy = CRYPT_INTEGER_BLOB { cbData: 16, pbData: WEB_TOKEN_ENTROPY.as_ptr() as *mut u8 };
+        let mut out = CRYPT_INTEGER_BLOB::default();
+        CryptUnprotectData(&input, None, Some(&entropy), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+            .map_err(|e| format!("CryptUnprotectData : {e}"))?;
+        let plain = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        let _ = LocalFree(HLOCAL(out.pbData as _));
+        Ok(plain)
+    }
+}
+
 #[cfg(not(windows))]
 pub mod wine {
     #[cfg(test)]

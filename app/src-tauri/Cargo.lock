@@ -1123,7 +1123,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "forever-launcher"
-version = "1.4.6"
+version = "1.4.7"
 dependencies = [
  "base64 0.22.1",
  "cbc",
@@ -1131,8 +1131,10 @@ dependencies = [
  "dirs 5.0.1",
  "hex",
  "memchr",
+ "native-tls",
  "rand 0.8.8",
  "reqwest 0.12.28",
+ "rustls",
  "serde",
  "serde_json",
  "sha1",
@@ -1141,6 +1143,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "tokio",
+ "tokio-rustls",
  "windows 0.58.0",
 ]
 

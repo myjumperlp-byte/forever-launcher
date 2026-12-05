@@ -186,11 +186,42 @@ pub fn write_launch_options(_settings: &Settings, portal: &str, ticket: &str, ga
             let r = set_str("CONNECTION_STRING", portal)
                 .and_then(|_| set_str("GAME_ACCOUNT", game_account))
                 .and_then(|_| RegSetValueExW(key, &HSTRING::from("WEB_TOKEN"), 0, REG_BINARY, Some(&blob)).ok());
+            // self-test: the ticket is read back and decrypted again, so a value that did not end up in the
+            // registry (or that the game cannot decrypt) is named here instead of a client that cannot log in
+            let broken = r.is_ok() && !ticket_read_back(key, ticket, &blob);
             let _ = RegCloseKey(key);
             r.map_err(|e| tf("registry", &[&e]))?;
+            if broken {
+                return Err(tf("ticket_broken", &[&path]));
+            }
         }
     }
     Ok(())
+}
+
+/// Reads the ticket back from the registry and decrypts it: same value, same user, same entropy. A half-written
+/// REG_BINARY, the ticket of another Windows user or one protected with other entropy is what only this read-back
+/// tells apart - before a client that cannot log in.
+#[cfg(windows)]
+unsafe fn ticket_read_back(
+    key: windows::Win32::System::Registry::HKEY,
+    ticket: &str,
+    blob: &[u8],
+) -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Registry::{RegQueryValueExW, REG_VALUE_TYPE};
+    let name = HSTRING::from("WEB_TOKEN");
+    let mut kind = REG_VALUE_TYPE::default();
+    let mut len = 0u32;
+    if RegQueryValueExW(key, &name, None, Some(&mut kind), None, Some(&mut len)).is_err() || len == 0 {
+        return false;
+    }
+    let mut buf = vec![0u8; len as usize];
+    if RegQueryValueExW(key, &name, None, Some(&mut kind), Some(buf.as_mut_ptr()), Some(&mut len)).is_err() {
+        return false;
+    }
+    buf.truncate(len as usize);
+    buf == blob && crate::dpapi::unprotect(&buf).map(|plain| plain == ticket.as_bytes()).unwrap_or(false)
 }
 
 /// The registry file body: the launch options of both products, and Wine's crash dialog switched off. A crashed

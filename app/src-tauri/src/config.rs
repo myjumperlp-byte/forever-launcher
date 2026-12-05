@@ -76,7 +76,7 @@ impl Default for LinuxSettings {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub server: Server,
@@ -87,6 +87,27 @@ pub struct Settings {
     /// Launcher language: fr, en, es, pt, or empty for the system language.
     pub language: String,
     pub linux: LinuxSettings,
+    /// Give up a start that has no key store after the login window, instead of a silent unpatched login (see
+    /// `patcher::Patcher::watch`).
+    pub strict: bool,
+    /// Keep the running build: a downloaded update waits until this setting is turned off again (see `update`).
+    pub no_update: bool,
+}
+
+// `#[serde(default)]` fills a missing field with the type's own default, so `strict` would be `false` without this
+// impl - an old settings.json would silently turn the gate off again.
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            server: Server::default(),
+            game_dir: String::new(),
+            locale: String::new(),
+            language: String::new(),
+            linux: LinuxSettings::default(),
+            strict: true,
+            no_update: false,
+        }
+    }
 }
 
 /// Login kept between launches: the 30-day launcher token of the bnetserver, never the password.
@@ -142,6 +163,15 @@ pub fn log_line(message: impl AsRef<str>) {
     let stamp = format!("{:02}:{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60, secs % 60);
     if let Some(mut file) = log_file("launcher.log", false) {
         let _ = writeln!(file, "{stamp} {}", message.as_ref());
+    }
+}
+
+/// One JSON line in session.log: what a start did (patch time, key stores, restores, exit code, session time), so a
+/// start that went wrong can be read afterwards without a debugger. The file stays next to settings.json.
+pub fn session_log(entry: &serde_json::Value) {
+    use std::io::Write;
+    if let Some(mut file) = log_file("session.log", false) {
+        let _ = writeln!(file, "{entry}");
     }
 }
 

@@ -151,11 +151,20 @@ mod imp {
         let _ = std::fs::write(dir.join(REPORT), text);
     }
 
-    pub fn certificate_status(_: &Settings) -> (bool, String) {
+    /// Whether that store holds the current CA. `admin_setup` writes the machine store while the status used to
+    /// read the user store alone: a certificate installed once then looked missing at every start, so the launcher
+    /// asked for the administrator permission again and again - or refused the start of a player whose
+    /// certificate the client had already accepted.
+    fn cert_in_store(machine: bool) -> Result<bool, ()> {
         unsafe {
-            let Ok(store) = CertOpenSystemStoreW(None, w!("ROOT")) else {
-                return (false, t("cert_store_unreadable").into());
+            let store = if machine {
+                CertOpenStore(CERT_STORE_PROV_SYSTEM_W, CERT_QUERY_ENCODING_TYPE(0), None,
+                              CERT_OPEN_STORE_FLAGS(CERT_SYSTEM_STORE_LOCAL_MACHINE_ID << CERT_SYSTEM_STORE_LOCATION_SHIFT),
+                              Some(w!("ROOT").as_ptr() as _))
+            } else {
+                CertOpenSystemStoreW(None, w!("ROOT"))
             };
+            let Ok(store) = store else { return Err(()) };
             let hash = ca::sha1();
             let blob = CRYPT_INTEGER_BLOB { cbData: 20, pbData: hash.as_ptr() as *mut u8 };
             let found = CertFindCertificateInStore(store, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0,
@@ -165,8 +174,22 @@ mod imp {
                 let _ = CertFreeCertificateContext(Some(found));
             }
             let _ = CertCloseStore(store, 0);
-            (ok, if ok { t("cert_ok_windows").into() } else { t("cert_missing").into() })
+            Ok(ok)
         }
+    }
+
+    pub fn certificate_status(_: &Settings) -> (bool, String) {
+        let user = cert_in_store(false);
+        let machine = cert_in_store(true);
+        if matches!(user, Ok(true)) || matches!(machine, Ok(true)) {
+            return (true, t("cert_ok_windows").into());
+        }
+        if user.is_err() && machine.is_err() {
+            return (false, t("cert_store_unreadable").into());
+        }
+        // the client accepts the machine store and the user store, so both have to be empty for this to be a real
+        // missing certificate (the one `admin_setup` installs is the machine store)
+        (false, t("cert_missing").into())
     }
 
     /// No Wine on Windows: nothing to report.

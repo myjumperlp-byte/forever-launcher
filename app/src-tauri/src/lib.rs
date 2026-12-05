@@ -318,6 +318,9 @@ async fn start(app: &AppHandle, settings: Settings) -> Result<(), String> {
     emit(app, "step", t("step_connecting"));
     // the server may have regenerated its certificates since this launcher was built
     ca::refresh(&settings.server).await;
+    // the certificate the client will see is checked here (chain, name, expiry), before the client is started
+    emit(app, "step", t("step_tls"));
+    ca::preflight(&settings.server).await?;
     let api = api::Api::new(&settings.server).await?;
     let login = match api.launcher_login(&session.token).await {
         Err(e) if e == "expired" => {
@@ -411,17 +414,42 @@ async fn launch(app: &AppHandle, settings: Settings) -> Result<(), String> {
         }
     }
     let patcher = patcher::Patcher::new(&settings.server.public_key, settings.server.region_group)?;
+    let strict = settings.strict;
+    let started = std::time::Instant::now();
+    // the installed client build goes to session.log, so a report can name it next to the start it came from
+    let client_build = config::installed_version(&settings.resolved_game_dir());
     let mut child = game::spawn(&settings)?;
     #[cfg(windows)]
     let mut suspended = SuspendedClient::new(child.id());
     #[cfg(target_os = "linux")]
     let session = settings.clone();
     let app = app.clone();
+    let reaper_app = app.clone();
     std::thread::spawn(move || {
         // reap the started process (on Linux it is umu-run / gamescope, which may exit early)
         let child_pid = child.id();
         std::thread::spawn(move || {
-            let _ = child.wait();
+            let status = child.wait();
+            let seconds = started.elapsed().as_secs();
+            let code = status.as_ref().ok().and_then(|s| s.code());
+            // exit code and session time go to session.log, next to the patcher's own lines (see patcher/mod.rs)
+            crate::config::session_log(&serde_json::json!({
+                "event": "exit",
+                "code": code,
+                "seconds": seconds,
+                "client": client_build,
+            }));
+            #[cfg(windows)]
+            let message = match code {
+                Some(code) => tf("session_exit", &[&code, &seconds]),
+                None => tf("session_closed", &[&seconds]),
+            };
+            #[cfg(not(windows))]
+            let message = {
+                let _ = code;
+                tf("session_closed", &[&seconds])
+            };
+            emit(&reaper_app, "session", message);
         });
         let first = wait_for_client(child_pid);
         match first {
@@ -429,14 +457,19 @@ async fn launch(app: &AppHandle, settings: Settings) -> Result<(), String> {
                 #[cfg(windows)]
                 {
                     // the client is still suspended: its image is mapped, so a key table it ships is patched before
-                    // the first instruction. Then it runs; the watcher below takes over for a store it builds later
-                    let early = patcher.patch_now(&mem);
+                    // the first instruction. Then it runs; the watcher below takes over for a store it builds at the
+                    // login (that one is written while the client is stopped again)
+                    let report = patcher.patch_now(&mem);
                     suspended.resume();
-                    log_line(if early {
-                        "patcher: key written before the client started"
-                    } else {
+                    log_line(if report.patched.is_empty() {
                         "patcher: no key store in the image, patching after start"
+                    } else {
+                        "patcher: key written before the client started"
                     });
+                    if !report.failed.is_empty() {
+                        let (array, why) = &report.failed[0];
+                        emit(&app, "warn", tf("key_patch_incomplete", &[&format!("{array:#x}"), why]));
+                    }
                 }
                 emit(&app, "running", t("running"));
                 patcher.watch(
@@ -446,9 +479,19 @@ async fn launch(app: &AppHandle, settings: Settings) -> Result<(), String> {
                         let better = !cur.alive() || other.rss() > (current_rss(cur) * 2).max(50 * 1024);
                         (other_pid(&other) != cur.pid() && better).then(|| Box::new(other) as Box<dyn patcher::Memory>)
                     },
+                    strict,
                     |ev| match ev {
                         patcher::Event::Log(m) => emit(&app, "log", m),
                         patcher::Event::Ready => emit(&app, "ready", t("ready")),
+                        // ready only for a complete patch: a store the client kept must not look patched
+                        patcher::Event::Warning(m) => emit(&app, "warn", m),
+                        patcher::Event::Failed(m) => {
+                            emit(&app, "error", m);
+                            // strict: the client can never log in with the server's key, so it is ended instead
+                            // of an unpatched login it could do nothing with
+                            #[cfg(windows)]
+                            let _ = patcher::terminate(child_pid);
+                        }
                         patcher::Event::Closed => {}
                     },
                 );
@@ -541,8 +584,23 @@ fn wait_for_client(child_pid: u32) -> Option<patcher::ProcessMemory> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // before the window: a downloaded update is swapped in and the new build takes over
-    update::apply_pending();
+    let settings = Settings::load();
+    // before the window: a downloaded update is swapped in and the new build takes over. The noUpdate setting
+    // pins the running build (one that kept changing on its own left players with four builds a day)
+    if !settings.no_update {
+        update::apply_pending();
+    }
+    // version and client build in launcher.log (the UI shows the version above the Play button): a report can name
+    // the build it came from
+    config::log_line(format!(
+        "launcher: {} ({}), client build {}",
+        env!("CARGO_PKG_VERSION"),
+        if settings.no_update { "no update" } else { "update allowed" },
+        settings
+            .client_build_mismatch(&realm::accepted())
+            .map(|(installed, _)| installed)
+            .unwrap_or_else(|| "unknown".into()),
+    ));
     // a new login epoch drops the saved token once: the player types the password, which is what makes the server
     // store the 64-byte Battle.net key again
     let forced_login = config::enforce_auth_epoch();
@@ -550,7 +608,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(AppState {
-            settings: Mutex::new(Settings::load()),
+            settings: Mutex::new(settings),
             playing: AtomicBool::new(false),
             forced_login: AtomicBool::new(forced_login),
         })

@@ -33,7 +33,7 @@ mod win;
 #[cfg_attr(target_os = "macos", allow(unused_imports))]
 pub use lin::{diagnose, find_client, ProcessMemory};
 #[cfg(windows)]
-pub use win::{find_client, resume, ProcessMemory};
+pub use win::{find_client, resume, suspend, terminate, ProcessMemory};
 
 use crate::i18n::{t, tf};
 use memchr::memmem;
@@ -68,6 +68,17 @@ const FIRST_ID: [u8; 4] = [1, 0, 0, 0];
 const SCAN_PAUSE: Duration = Duration::from_millis(250);
 const SCAN_PAUSE_IDLE: Duration = Duration::from_secs(2);
 const IDLE_AFTER: Duration = Duration::from_secs(60);
+/// Pause of the login pass, which only looks at the regions that are new since the last pass: the store the
+/// client builds at the login sits in a region that was not there before (a new heap block, a new mapping). The world
+/// server sends SMSG_ENTER_ENCRYPTED_MODE only Network.EnterEncryptedModeDelay (1.5 s) after the login, so the key
+/// has to be in place well within that window.
+const LOGIN_PAUSE: Duration = Duration::from_millis(50);
+/// Every writable region that is not a file on disk is scanned at most this often: a store the client builds later
+/// *inside* a region that was already there is only found by that pass.
+const FULL_SCAN: Duration = Duration::from_secs(1);
+/// How long the login pass waits for a store before strict mode gives the start up instead of a silent unpatched
+/// login (see `Patcher::watch`).
+const LOGIN_WINDOW: Duration = Duration::from_secs(60);
 
 /// A region of the client process a key store can sit in.
 #[derive(Clone, Debug, PartialEq)]
@@ -128,9 +139,37 @@ enum State {
 
 pub enum Event {
     Log(String),
-    /// The key is in place: the player can enter the realm.
+    /// The key is in place in every store that was found: the player can enter the realm.
     Ready,
+    /// The key is in place, but a store that was found was not written (see the log line): the player sees
+    /// "partly" instead of a success that is not there.
+    Warning(String),
+    /// The start is given up: no key store within the login window in strict mode (see `Patcher::watch`).
+    Failed(String),
     Closed,
+}
+
+/// Stops the client while its store is written (Windows). On Linux the game is a Wine process and its store is
+/// written without a client that could read Blizzard's key in between (see `scan_hot`), so nothing is stopped there.
+#[cfg(windows)]
+fn suspend_threads(pid: u32) -> usize {
+    suspend(pid)
+}
+
+#[cfg(not(windows))]
+fn suspend_threads(_: u32) -> usize {
+    0
+}
+
+/// Runs the client again after `suspend_threads`.
+#[cfg(windows)]
+fn resume_threads(pid: u32) -> usize {
+    resume(pid)
+}
+
+#[cfg(not(windows))]
+fn resume_threads(_: u32) -> usize {
+    0
 }
 
 /// One place in the client that holds the key store.
@@ -340,32 +379,70 @@ impl Patcher {
     /// key table the client's image already carries is replaced before its first instruction. Returns whether a
     /// store was written.
     #[cfg(windows)]
-    pub fn patch_now(&self, mem: &dyn Memory) -> bool {
+    pub fn patch_now(&self, mem: &dyn Memory) -> PatchReport {
         let stores = self.scan(mem);
-        !self.patch_all(mem, &stores).patched.is_empty()
+        self.patch_all(mem, &stores)
+    }
+
+    /// One pass of the login window: the regions that are new since the last pass, and with `full` every writable
+    /// region that is not a file on disk (a store the client builds later inside a region that was already there is
+    /// only found by that pass). Every pass remembers the regions it looked at.
+    fn login_scan(&self, mem: &dyn Memory, seen: &mut Vec<(u64, u64)>, full: bool) -> Vec<Found> {
+        let regions = mem.regions();
+        let fresh: Vec<Region> = regions
+            .iter()
+            .filter(|r| r.writable() && !seen.iter().any(|(lo, hi)| *lo == r.lo && *hi == r.hi))
+            .cloned()
+            .collect();
+        *seen = regions.iter().map(|r| (r.lo, r.hi)).collect();
+        let mut found = self.scan_regions(mem, &fresh);
+        if full {
+            found.extend(self.scan_hot(mem));
+            found.sort_by_key(|f| f.array);
+            found.dedup_by_key(|f| f.array);
+        }
+        found
     }
 
     /// Watches the client until it closes. `switch` may return a better process (Linux: the Wine launcher process
     /// is found before the real game process).
+    /// `strict`: give the start up (with a message) when no store was found within `LOGIN_WINDOW`, instead of
+    /// leaving a client that can only ever log in with Blizzard's key.
     pub fn watch(&self, mut mem: Box<dyn Memory>, mut switch: impl FnMut(&dyn Memory) -> Option<Box<dyn Memory>>,
-                 mut emit: impl FnMut(Event)) {
+                 strict: bool, mut emit: impl FnMut(Event)) {
         // every store patched last: re-read every pass, because the client rebuilds them at every login
         let mut stores: Vec<u64> = Vec::new();
-        // a store that fails every pass is logged once, not once per scan (the loop runs four times a second)
+        // a store that fails every pass is logged once, not once per scan (the loop runs up to twenty times a second)
         let mut said_failed: HashSet<u64> = HashSet::new();
         let mut last_switch = Instant::now();
         let started = Instant::now();
         let mut said_waiting = false;
         let mut said_missing = false;
         let mut said_unwritable = false;
-        // the broad pass over every writable region is expensive, the fast one is not: two fast passes first
-        let mut broad = false;
-        let mut hot_passes = 0u32;
+        // the regions the login pass already looked at, and when they were scanned the last time
+        let mut seen: Vec<(u64, u64)> = Vec::new();
+        let mut last_full = Instant::now() - FULL_SCAN;
+        let mut restores = 0u32;
+        // the first patch of this session, for the summary line the UI shows when the game closes
+        let mut patched_ms: Option<u64> = None;
         loop {
             if !mem.alive() {
                 if let Some(other) = switch(mem.as_ref()) {
                     mem = other;
                     continue;
+                }
+                // the session line the UI logs ("patched in X ms, Y restores, closed after Z s")
+                if let Some(ms) = patched_ms {
+                    emit(Event::Log(tf("session_summary", &[&ms, &restores, &started.elapsed().as_secs()])));
+                }
+                // what the session did goes to session.log as one JSON line per start (see config::session_log)
+                if !stores.is_empty() {
+                    crate::config::session_log(&serde_json::json!({
+                        "event": "closed",
+                        "seconds": started.elapsed().as_secs(),
+                        "stores": stores.len(),
+                        "restores": restores,
+                    }));
                 }
                 emit(Event::Closed);
                 return;
@@ -386,7 +463,7 @@ impl Patcher {
                             Ok(()) => {
                                 said_failed.remove(&array);
                                 emit(Event::Log(t("key_restored").into()));
-                                emit(Event::Ready);
+                                restores += 1;
                                 alive.push(array);
                             }
                             Err(e) => {
@@ -417,22 +494,33 @@ impl Patcher {
                     mem = other;
                 }
             }
-            let found = if broad { self.scan(mem.as_ref()) } else { self.scan_hot(mem.as_ref()) };
+            // the client builds its key store at the login, and the world server waits 1.5 s after the login
+            // (Network.EnterEncryptedModeDelay) for the key: the regions that are new since the last pass are looked
+            // at every 50 ms, and every writable region that is not a file on disk once a second (a store built later
+            // inside a region that was already there is only found by that pass)
+            let full = last_full.elapsed() >= FULL_SCAN;
+            if full {
+                last_full = Instant::now();
+            }
+            let found = self.login_scan(mem.as_ref(), &mut seen, full);
             if found.is_empty() {
-                hot_passes += 1;
-                if !broad && hot_passes >= 2 {
-                    broad = true;
-                    emit(Event::Log(t("key_store_broad_scan").into()));
-                }
                 if !said_waiting {
                     emit(Event::Log(t("waiting_realm").into()));
                     said_waiting = true;
                 }
-                if !said_missing && broad && started.elapsed() > Duration::from_secs(3) {
+                if !said_missing && full && started.elapsed() > Duration::from_secs(3) {
                     emit(Event::Log(t("key_store_missing").into()));
                     said_missing = true;
                 }
-                std::thread::sleep(if started.elapsed() > IDLE_AFTER { SCAN_PAUSE_IDLE } else { SCAN_PAUSE });
+                // strict: a start that never gets a key store could only log in with Blizzard's key, so it is given
+                // up with a message instead of a silent unpatched login (nothing the player could do afterwards)
+                if strict && started.elapsed() > LOGIN_WINDOW {
+                    let message = tf("key_store_abort", &[&LOGIN_WINDOW.as_secs()]);
+                    crate::config::log_line(format!("patcher: {message}"));
+                    emit(Event::Failed(message));
+                    return;
+                }
+                std::thread::sleep(if started.elapsed() > IDLE_AFTER { SCAN_PAUSE_IDLE } else { LOGIN_PAUSE });
                 continue;
             }
             let (writable, unwritable): (Vec<Found>, Vec<Found>) = found.into_iter().partition(|f| f.region.writable());
@@ -444,37 +532,54 @@ impl Patcher {
                 said_unwritable = true;
             }
             if writable.is_empty() {
-                std::thread::sleep(SCAN_PAUSE);
+                std::thread::sleep(LOGIN_PAUSE);
                 continue;
             }
+            // the client is stopped while its store is written and read back, so it cannot read Blizzard's key in
+            // between, and the server's key is in place before its first login
+            let pid = mem.pid();
+            let suspended = suspend_threads(pid);
             let report = self.patch_all(mem.as_ref(), &writable);
+            let resumed = resume_threads(pid);
             for f in writable.iter().filter(|f| report.patched.contains(&f.array)) {
                 emit(Event::Log(tf("key_store_at", &[&f.whereabouts()])));
             }
-            // a store that was found but not written is reported, not counted as patched - once per store, not
-            // once per scan: the loop runs four times a second. A store that was already reported is not reported
-            // again until it is written (the `State::Patched`/`Ok` arms clear it) or the memory goes away.
-            let mut fresh = false;
-            for (array, why) in &report.failed {
-                if said_failed.insert(*array) {
-                    emit(Event::Log(tf("key_write_failed_at", &[&format!("{array:#x}"), why])));
-                    fresh = true;
-                }
-            }
             if report.patched.is_empty() {
-                if fresh {
-                    // writable is never empty here, so `failed` holds the reason of at least one store
-                    let why = report.failed.first().map(|(_, e)| e.clone()).unwrap_or_default();
-                    emit(Event::Log(tf("key_write_retry", &[&why])));
+                // a store that was found but not written is reported, not counted as patched - once per store, not
+                // once per scan
+                for (array, why) in &report.failed {
+                    if said_failed.insert(*array) {
+                        emit(Event::Log(tf("key_write_failed_at", &[&format!("{array:#x}"), why])));
+                    }
                 }
-                std::thread::sleep(SCAN_PAUSE);
+                let why = report.failed.first().map(|(_, e)| e.clone()).unwrap_or_default();
+                emit(Event::Log(tf("key_write_retry", &[&why])));
+                std::thread::sleep(LOGIN_PAUSE);
                 continue;
             }
-            emit(Event::Log(tf("key_written", &[&self.group])));
-            if report.patched.len() > 1 {
-                emit(Event::Log(tf("many_key_stores_patched", &[&report.patched.len()])));
+            let ms = started.elapsed().as_millis() as u64;
+            patched_ms.get_or_insert(ms);
+            emit(Event::Log(tf("key_store_found", &[&ms])));
+            emit(Event::Log(tf("key_store_patched", &[&suspended, &resumed])));
+            crate::config::session_log(&serde_json::json!({
+                "event": "patched",
+                "ms": ms,
+                "stores": report.patched.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>(),
+                "regions": writable
+                    .iter()
+                    .filter(|f| report.patched.contains(&f.array))
+                    .map(|f| f.region.perm)
+                    .collect::<Vec<_>>(),
+                "group": self.group,
+            }));
+            // ready only when every store that was found is written and verified: a store the client kept with
+            // Blizzard's key must not be reported as patched
+            if report.failed.is_empty() {
+                emit(Event::Ready);
+            } else {
+                let (array, why) = &report.failed[0];
+                emit(Event::Warning(tf("key_patch_incomplete", &[&format!("{array:#x}"), why])));
             }
-            emit(Event::Ready);
             stores = report.patched;
         }
     }
@@ -824,5 +929,97 @@ mod tests {
         let data: Vec<u8> = 1u32.to_le_bytes().repeat(0x1000 / 4);
         let heap = Heap { data: RefCell::new(data), regions: vec![(0, 0x1000, true, false, "")] };
         assert!(p.scan(&heap).is_empty());
+    }
+
+    #[test]
+    fn the_login_pass_finds_a_store_the_client_builds_later() {
+        // the client maps a new region at the login and builds its store there: the 50 ms pass on new regions
+        // finds it, the pass right after does not look at it again, the full pass (once a second) does
+        let p = patcher("CD");
+        let mut heap = Heap { data: RefCell::new(vec![0u8; 0x1000]), regions: vec![(0, 0x1000, true, false, "")] };
+        let mut seen = Vec::new();
+        assert!(p.login_scan(&heap, &mut seen, false).is_empty());
+        {
+            let mut data = heap.data.borrow_mut();
+            data.resize(0x2000, 0);
+            write_store(&mut data, 0x1000, &new_keys(0x80));
+        }
+        heap.regions.push((0x1000, 0x2000, true, false, ""));
+        let found = p.login_scan(&heap, &mut seen, false);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].array, BASE + 0x1000);
+        // already looked at: the next 50 ms pass does not see it, the full pass still does
+        assert!(p.login_scan(&heap, &mut seen, false).is_empty());
+        assert_eq!(p.login_scan(&heap, &mut seen, true).len(), 1);
+    }
+
+    #[test]
+    fn a_store_found_in_a_late_region_is_patched_within_100_ms() {
+        let p = patcher("CD");
+        let mut heap = Heap { data: RefCell::new(vec![0u8; 0x1000]), regions: vec![(0, 0x1000, true, false, "")] };
+        let mut seen = Vec::new();
+        assert!(p.login_scan(&heap, &mut seen, false).is_empty());
+        {
+            let mut data = heap.data.borrow_mut();
+            data.resize(0x2000, 0);
+            write_store(&mut data, 0x1000, &new_keys(0x80));
+        }
+        heap.regions.push((0x1000, 0x2000, true, false, ""));
+        let found = p.login_scan(&heap, &mut seen, false);
+        let started = Instant::now();
+        let report = p.patch_all(&heap, &found);
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!(report.patched.len(), 1, "{report:?}");
+        assert!(started.elapsed() < Duration::from_millis(100), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_store_the_client_puts_back_is_patched_again() {
+        let p = patcher("CD");
+        let heap = Heap::with_stores(&shipped_keys());
+        let stores = p.scan(&heap);
+        assert!(p.patch_all(&heap, &stores).failed.is_empty());
+        // the client rebuilds its table with Blizzard's key ("server key put back" in launcher.log)
+        {
+            let mut data = heap.data.borrow_mut();
+            write_store(&mut data, 0x100, &shipped_keys());
+            write_store(&mut data, 0x800, &shipped_keys());
+        }
+        let stores = p.scan(&heap);
+        assert_eq!(stores.len(), 2, "{stores:?}");
+        assert!(stores.iter().all(|f| f.state == State::Original), "{stores:?}");
+        let report = p.patch_all(&heap, &stores);
+        assert_eq!(report.patched.len(), 2, "{report:?}");
+        assert!(p.scan(&heap).iter().all(|f| f.state == State::Patched));
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_written_is_reported() {
+        // a client that refuses every write: the store is found, but it must not be counted as patched
+        struct Refusing(Heap);
+        impl Memory for Refusing {
+            fn regions(&self) -> Vec<Region> {
+                self.0.regions()
+            }
+            fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
+                self.0.read(addr, len)
+            }
+            fn write(&self, _: u64, _: &[u8]) -> bool {
+                false
+            }
+            fn alive(&self) -> bool {
+                true
+            }
+            fn pid(&self) -> u32 {
+                1
+            }
+        }
+        let p = patcher("CD");
+        let heap = Refusing(Heap::with_stores(&shipped_keys()));
+        let stores = p.scan(&heap);
+        assert_eq!(stores.len(), 2, "{stores:?}");
+        let report = p.patch_all(&heap, &stores);
+        assert!(report.patched.is_empty(), "{report:?}");
+        assert_eq!(report.failed.len(), 2, "{report:?}");
     }
 }

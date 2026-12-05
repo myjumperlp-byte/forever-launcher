@@ -23,8 +23,9 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, K32GetMappedFileNameW, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, OpenThread, ResumeThread, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION,
-    PROCESS_VM_READ, PROCESS_VM_WRITE, THREAD_SUSPEND_RESUME,
+    GetExitCodeProcess, OpenProcess, OpenThread, ResumeThread, SuspendThread, TerminateProcess,
+    PROCESS_QUERY_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
+    THREAD_SUSPEND_RESUME,
 };
 
 pub struct ProcessMemory {
@@ -179,6 +180,41 @@ pub fn resume(pid: u32) -> usize {
         let _ = CloseHandle(snap);
     }
     resumed
+}
+
+/// Suspends every thread of the client, the mirror of `resume`: the store the client builds at the login is written
+/// while the client is stopped (see `Patcher::watch`), so it cannot read Blizzard's key in between. Returns how many
+/// threads were suspended (0: already stopped, or gone).
+pub fn suspend(pid: u32) -> usize {
+    let mut suspended = 0;
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else { return 0 };
+        let mut entry = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+        let mut ok = Thread32First(snap, &mut entry).is_ok();
+        while ok {
+            if entry.th32OwnerProcessID == pid {
+                if let Ok(thread) = OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID) {
+                    if SuspendThread(thread) != u32::MAX {
+                        suspended += 1;
+                    }
+                    let _ = CloseHandle(thread);
+                }
+            }
+            ok = Thread32Next(snap, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    suspended
+}
+
+/// Ends the client: strict mode gives a start up that never got a key store (see `Patcher::watch`).
+pub fn terminate(pid: u32) -> bool {
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, pid) else { return false };
+        let ok = TerminateProcess(handle, 1).is_ok();
+        let _ = CloseHandle(handle);
+        ok
+    }
 }
 
 /// The running client (Wow.exe, or WowB.exe for the old channel) using the most memory.

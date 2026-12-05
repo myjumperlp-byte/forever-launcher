@@ -5,6 +5,11 @@
 //! read-only), but it can be renamed. So a download waits in the launcher's folder and is put in place right at the
 //! start of the next launch, before the window opens: rename the current file (or .app) aside, move the new one in,
 //! start it again. The old file is removed at the following start.
+//!
+//! **Rolling back**: `apply_pending` runs only when the `noUpdate` setting is off (see `config::Settings`), so a build
+//! that misbehaves is replaced by setting it: download the 1.4.6 asset from the releases page, quit the launcher and put
+//! that file in place of the launcher's own (the same swap, by hand). Nothing here goes back by itself, because
+//! `swap_file` removes the replaced build at the next start instead of keeping it.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};

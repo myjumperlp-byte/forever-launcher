@@ -1,6 +1,6 @@
 [package]
 name = "forever-launcher"
-version = "1.4.6"
+version = "1.4.7"
 description = "Forever Launcher - WoW Forever 1.60.1 on a TrinityCore server"
 edition = "2021"
 publish = false
@@ -30,9 +30,14 @@ memchr = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots", "rustls-tls-webpki-roots"] }
 des = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
+# preflight: a TLS handshake to the bnet port with the current CA as the only root, before the client starts
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [target.'cfg(windows)'.dependencies]
-# Windows: the system TLS (schannel), no C code to build
+# Windows: the system TLS (schannel), no C code to build; the preflight handshake checks the machine root store
+# the game client uses (see ca::handshake)
+native-tls = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
 windows = { version = "0.58", features = [
     "Win32_Foundation",

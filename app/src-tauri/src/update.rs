@@ -210,20 +210,44 @@ pub fn apply_pending() {
             let _ = std::fs::remove_dir_all(pending_dir());
             restart();
         }
-        Err(e) => crate::config::log_line(format!("update: {} could not be installed: {e}", pending.version)),
+        Err(e) => {
+            crate::config::log_line(format!("update: {} could not be installed: {e}", pending.version));
+            // the download stays, and so does its record: the next start tries the swap again instead of fetching the
+            // whole build once more. A start that still cannot swap only adds this line and continues normally.
+            let _ = std::fs::write(pending_file(), &text);
+        }
     }
 }
 
 /// Renames the current file aside and moves the download into its place.
 fn swap_file(new: &Path) -> Result<(), String> {
     let target = launch_target().ok_or_else(|| "no program to replace".to_string())?;
+    // a download that is no longer there cannot be installed: name it, instead of failing on the program's path
+    if !new.is_file() {
+        return Err(format!("{} : download missing", new.display()));
+    }
+    if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{} : {e}", dir.display()))?;
+    }
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let old = target.with_file_name(format!("{name}.old"));
     let _ = std::fs::remove_file(&old);
-    std::fs::rename(&target, &old).map_err(|e| format!("{} : {e}", target.display()))?;
-    let placed = std::fs::rename(new, &target).or_else(|_| std::fs::copy(new, &target).map(|_| ()));
+    // A program that is not at its own path any more (moved away, removed by a virus scanner, replaced by an update
+    // that could not write it) has nothing to keep aside: it is only put in place, and there is nothing to restore.
+    let moved_aside = match std::fs::rename(&target, &old) {
+        Ok(()) => true,
+        Err(_) if !target.exists() => false,
+        Err(e) => return Err(format!("{} : {e}", target.display())),
+    };
+    let placed = std::fs::rename(new, &target).or_else(|_| {
+        // a partly written target, or a file that is still there: the copy needs the place free
+        let _ = std::fs::remove_file(&target);
+        std::fs::copy(new, &target).map(|_| ())
+    });
     if let Err(e) = placed {
-        let _ = std::fs::rename(&old, &target);
+        if moved_aside {
+            let _ = std::fs::rename(&old, &target);
+        }
         return Err(format!("{} : {e}", target.display()));
     }
     #[cfg(unix)]

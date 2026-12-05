@@ -20,7 +20,9 @@
 //! never found apart from one that was found and could not be written.
 //!
 //! Written is every private mapping and Wine's memfd memory (`Region::writable`): a write through a mapping of a file
-//! on disk would also reach that file, but a memfd has no file behind it.
+//! on disk would also reach that file, but a memfd has no file behind it. On Windows the same holds for a section view
+//! with no file behind it (pagefile-backed) and for a copy-on-write view; only a view of a file on disk is left alone,
+//! and it is reported with that file's path.
 
 #[cfg(not(windows))]
 mod lin;
@@ -79,8 +81,9 @@ pub struct Region {
     /// `true` when the mapping is backed by a file on disk (`Wow.exe`). Such a region is read in the second, slower
     /// pass only: see `scan_hot`.
     pub backed: bool,
-    /// Wine's own memory: a memfd or `/dev/shm` mapping the client runs in under Proton, not a file on disk. It
-    /// belongs to the client process and is gone when it closes, so it may be written even when mapped shared.
+    /// Memory with no file on disk behind it: Wine's own memory (a memfd or `/dev/shm` mapping under Proton), or on
+    /// Windows a pagefile-backed section view or a copy-on-write view. It belongs to the client process and is gone when
+    /// it closes, so it may be written even when mapped shared.
     pub scratch: bool,
 }
 
@@ -537,8 +540,8 @@ mod tests {
             self.regions
                 .iter()
                 .map(|(lo, hi, private, read_only, name)| {
-                    // the memfd Wine maps for the client: not on disk, so not part of the slow pass
-                    let memfd = name.contains("memfd");
+                    // the memfd Wine maps for the client, or a Windows section with no file: not on disk
+                    let scratch = name.contains("memfd") || *name == "[mapped]";
                     Region {
                         lo: BASE + *lo as u64,
                         hi: BASE + *hi as u64,
@@ -550,8 +553,8 @@ mod tests {
                             "rw-s"
                         },
                         name: name.to_string(),
-                        backed: name.starts_with('/') && !memfd,
-                        scratch: memfd,
+                        backed: name.starts_with('/') && !scratch,
+                        scratch,
                     }
                 })
                 .collect()
@@ -750,6 +753,24 @@ mod tests {
         assert!(report.failed.is_empty(), "{report:?}");
         let after = p.scan(&heap);
         assert_eq!(after[0].state, State::Original, "the file-backed mapping must stay untouched");
+    }
+
+    #[test]
+    fn a_section_without_a_file_behind_it_is_written() {
+        // Windows: the client's table in a pagefile-backed section view (`rw-s`, no file behind it). Launcher 1.4.5
+        // reported it and patched only the private copies, which the client then put back to Blizzard's key.
+        let p = patcher("9A");
+        let heap = Heap::with_store_in(&new_keys(0x80), 0x100, vec![(0, 0x1000, false, false, "[mapped]")]);
+
+        let stores = p.scan(&heap);
+        assert_eq!(stores.len(), 1, "{stores:?}");
+        assert_eq!(stores[0].region.perm, "rw-s", "{stores:?}");
+        assert!(stores[0].region.writable(), "a section with no file may be written: {stores:?}");
+
+        let report = p.patch_all(&heap, &stores);
+        assert_eq!(report.patched.len(), 1, "{report:?}");
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!(p.scan(&heap)[0].state, State::Patched);
     }
 
     #[test]

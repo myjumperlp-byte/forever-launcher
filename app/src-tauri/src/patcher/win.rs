@@ -3,6 +3,11 @@
 //! The key store is not necessarily in the heap: the client's own .data section is MEM_IMAGE, and under some clients a
 //! section view is MEM_MAPPED. Every committed region whose pages can be written is read, not only MEM_PRIVATE pages with
 //! PAGE_READWRITE - a store in the image was invisible to launcher 1.4.3 and earlier.
+//!
+//! A section view is only written when there is no file behind it: a pagefile-backed section (the client's own arena) or
+//! a copy-on-write view keeps the write inside the client. A view of a file on disk is read and reported with the file's
+//! path - 1.4.5 wrote neither, and the log of a Windows client showed its table in such a view while the private copies
+//! it patched were put back to Blizzard's key afterwards.
 
 use super::{Memory, Region};
 use std::ffi::c_void;
@@ -16,7 +21,7 @@ use windows::Win32::System::Memory::{
     VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, PAGE_EXECUTE_READWRITE,
     PAGE_EXECUTE_WRITECOPY, PAGE_READWRITE, PAGE_WRITECOPY,
 };
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, K32GetMappedFileNameW, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, OpenThread, ResumeThread, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION,
     PROCESS_VM_READ, PROCESS_VM_WRITE, THREAD_SUSPEND_RESUME,
@@ -55,6 +60,18 @@ impl ProcessMemory {
     }
 }
 
+/// The file behind a section view (`\Device\HarddiskVolume…\…\Wow.exe`), or None for a section with no file behind it
+/// (pagefile-backed memory the client allocated itself).
+fn mapped_file(handle: HANDLE, base: usize) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let n = unsafe { K32GetMappedFileNameW(handle, base as *const c_void, &mut buf) };
+    if n == 0 {
+        return None;
+    }
+    let len = (n as usize).min(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
 impl Memory for ProcessMemory {
     fn regions(&self) -> Vec<Region> {
         let mut out = Vec::new();
@@ -72,29 +89,30 @@ impl Memory for ProcessMemory {
                 // the key store need not sit in the heap: read the client's own .data section (MEM_IMAGE) and section
                 // views (MEM_MAPPED) too, whenever their pages can be written
                 let p = info.Protect.0;
+                let copy_on_write = p & (PAGE_WRITECOPY.0 | PAGE_EXECUTE_WRITECOPY.0) != 0;
                 let writable = p
                     & (PAGE_READWRITE.0 | PAGE_WRITECOPY.0 | PAGE_EXECUTE_READWRITE.0 | PAGE_EXECUTE_WRITECOPY.0)
                     != 0;
                 if writable {
-                    let mapped = info.Type == MEM_MAPPED;
-                    let name = if info.Type == MEM_IMAGE {
-                        "[image]"
-                    } else if mapped {
-                        "[mapped]"
-                    } else {
-                        ""
+                    // a view of a file on disk would carry the write into that file: read it, report its path, never
+                    // write it. A section with no file behind it (pagefile-backed) or a copy-on-write view keeps the
+                    // write inside the client, so the store in it is written like a private one.
+                    let (perm, name, backed, scratch) = match info.Type {
+                        MEM_IMAGE => ("rw-p", "[image]".to_string(), false, false),
+                        MEM_MAPPED => match mapped_file(self.handle, base) {
+                            Some(path) if !copy_on_write => ("rw-s", path, true, false),
+                            file => ("rw-s", file.unwrap_or_else(|| "[mapped]".into()), false, true),
+                        },
+                        _ => ("rw-p", String::new(), false, false),
                     };
                     out.push(Region {
                         lo: base as u64,
                         hi: (base + info.RegionSize) as u64,
-                        // a write to a section view would reach every process mapping it: report, do not write
-                        perm: if mapped { "rw-s" } else { "rw-p" },
-                        name: name.to_string(),
-                        // the fast pass on Windows reads every writable region: the store is in the image as often
-                        // as on the heap
-                        backed: false,
-                        // no memfd: Windows memory is the process's own private memory
-                        scratch: false,
+                        perm,
+                        name,
+                        // the fast pass stays off a view of a file: it is big and the store is almost never in it
+                        backed,
+                        scratch,
                     });
                 }
             }

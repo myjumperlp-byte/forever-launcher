@@ -68,6 +68,8 @@ impl Memory for ProcessMemory {
                     // MEM_PRIVATE only: Windows has no file-backed writable regions in this list, so every region is
                     // part of the fast pass
                     backed: false,
+                    // no memfd: Windows memory is the process's own private memory
+                    scratch: false,
                 });
             }
             let next = base.saturating_add(info.RegionSize);

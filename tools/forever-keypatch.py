@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Writes the server's public key into a running Wow.exe (Wine/Proton) on Linux.
 
-Why this exists: launcher 1.4.1 scans *every* writable region of the client and reads
-file-backed and shared mappings too. On a large client that pass takes longer than the
-seconds the client leaves before it checks the key, so the store is never reached and the
-realm login ends with `server identity check failed regionGroup="8"`. Launcher 1.3.8 only
-scanned the anonymous heap (`rw-p`, inode 0) and was fast.
+Why this exists: under Wine/Proton the client keeps its key store in Wine's memfd mapping
+(`/memfd:wine_anonymous`, or an unnamed mapping with an inode), not in the anonymous heap
+(inode 0) it uses on Windows. Launcher 1.3.8 only looked at inode 0, and 1.4.0-1.4.2 found a
+table only by Blizzard's keys or by its shape in regions up to 32 MiB - so on Linux the store
+was never recognised and the realm login ended with `server identity check failed
+regionGroup="8"`.
 
-This script does the 1.3.8 scan (small, fast, heap first) and then -- only if that finds
-nothing -- the broader scan, region by region, smallest first. It runs next to the game,
-so nothing has to be rebuilt.
+This script finds the store by its entry ids (the first id, `01 00 00 00`) instead, in every
+writable region and without a size limit, Wine's own memory first. It runs next to the game,
+so a test needs nothing rebuilt.
 
 Usage (Linux, same user that runs the launcher, game already started or about to start):
 
@@ -38,13 +39,9 @@ from pathlib import Path
 COUNT = 12
 ENTRY = 40
 BLOCK = ENTRY * COUNT
-FLAGS = bytes([1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1])
 CLIENT_EXES = ("wow.exe", "wowb.exe")
 
 CHUNK = 4 * 1024 * 1024
-# A region bigger than this is walked last and only when nothing else matched: the store
-# has never been seen in a mapping of hundreds of megabytes, and reading one is slow.
-HUGE = 512 * 1024 * 1024
 
 
 def die(text, code=1):
@@ -84,21 +81,24 @@ def load_settings(explicit):
 
 
 def key_shaped(key):
-    if not any(key):
-        return False
-    return sum(1 for b in key if 33 <= b <= 126) <= 8
+    """Not zero and not a readable string: the keys of the shipped table alone have 10-17 printable
+    bytes each, so a "barely printable" limit throws the real table away."""
+    return any(key) and not all(0x20 <= b <= 0x7E for b in key)
 
 
 def store_state(block, new_key, group):
-    """None when the block is not a key store, else 'original' or 'patched'."""
+    """None when the block is not a key store, else 'original' or 'patched'.
+
+    Only the entry ids and the keys are checked. The flag and padding bytes behind each key are
+    uninitialised in the client (7f, 00 and 07 all occur, more under Proton), so requiring the
+    shipped values is what made a table of a newer client build unrecognisable.
+    """
     if len(block) != BLOCK:
         return None
     seen = set()
     for e in range(COUNT):
         o = e * ENTRY
         if struct.unpack_from("<I", block, o)[0] != e + 1:
-            return None
-        if block[o + 36] != FLAGS[e] or block[o + 38:o + 40] != b"\x00\x00":
             return None
         key = block[o + 4:o + 36]
         if not key_shaped(key) or key in seen:
@@ -164,7 +164,12 @@ def rss_pages(pid):
 
 
 def regions(pid):
-    """Writable mappings, parsed into (lo, hi, private, anonymous, name)."""
+    """Writable mappings, parsed into (lo, hi, private, anonymous, name).
+
+    "anonymous" is Wine's own memory, not a file on disk: the heap (inode 0), or a memfd
+    (`/memfd:wine_anonymous`, or an unnamed mapping with an inode). Under Proton the client
+    keeps its key store in the memfd, so that is where the first pass has to look.
+    """
     out = []
     try:
         with open(f"/proc/{pid}/maps", "r", encoding="utf-8", errors="replace") as f:
@@ -184,30 +189,29 @@ def regions(pid):
                     continue
                 if hi <= lo:
                     continue
-                out.append((lo, hi, perms.endswith("p"), inode == "0", name))
+                anon = inode == "0" or "memfd" in name or (not name and inode != "0")
+                out.append((lo, hi, perms.endswith("p"), anon, name))
     except OSError:
         return []
     return out
 
 
-def bands(regs, huge):
-    """Heap first: anonymous private, then private file-backed, then shared; small first.
+def bands(regs, huge=False):
+    """Wine's own memory first (heap and memfd), then file-backed private, then shared; small first.
 
-    Regions above `HUGE` are left out unless `huge` is set: the store has never been seen in
-    one, and reading hundreds of megabytes every half second is what broke 1.4.1.
+    No region is skipped for its size: under Proton the key store sits in Wine's memfd mapping,
+    which is regularly larger than the 512 MiB that launcher 1.4.1/1.4.2 left out.
     """
     def band(r):
         _, _, private, anonymous, _ = r
-        if private and anonymous:
+        if anonymous:
             return 0
         if private:
             return 1
         return 2
 
-    usable = [r for r in regs if huge or r[1] - r[0] <= HUGE]
-    skipped = [r for r in regs if not (huge or r[1] - r[0] <= HUGE)]
-    usable.sort(key=lambda r: (band(r), r[1] - r[0]))
-    return usable, skipped, band
+    usable = sorted(regs, key=lambda r: (band(r), r[1] - r[0]))
+    return usable, [], band
 
 
 def read_at(fd, addr, size):
@@ -262,7 +266,7 @@ def write_key(fd, array, group, new_key):
     return None
 
 
-def attempt(pid, key_hex, group, huge, quiet=False):
+def attempt(pid, key_hex, group, quiet=False):
     """One pass over the client. Returns (result, message)."""
     new_key = bytes.fromhex(key_hex)
     if len(new_key) != 32:
@@ -280,7 +284,7 @@ def attempt(pid, key_hex, group, huge, quiet=False):
     except OSError as e:
         return "permission", f"cannot open /proc/{pid}/mem: {e}"
     try:
-        regs, skipped, band = bands(regions(pid), huge)
+        regs, _, band = bands(regions(pid))
         if not regs:
             return "missing", f"no writable mapping in pid {pid} (client still loading?)"
         # stage 1: the anonymous heap, where the store sits in 1.3.8 and in every build so far.
@@ -293,8 +297,7 @@ def attempt(pid, key_hex, group, huge, quiet=False):
             found = scan(fd, [r for r in regs if band(r) != 0], new_key, group)
         if not found:
             if not quiet:
-                note = f", {len(skipped)} region(s) above {HUGE // 1024 // 1024} MiB skipped (--all)" if skipped else ""
-                print(f"pid {pid}: {len(fast)} heap region(s), {len(regs)} writable in total{note}, no key store yet")
+                print(f"pid {pid}: {len(fast)} Wine/heap region(s), {len(regs)} writable in total, no key store yet")
             return "missing", "key store not found"
         if broad and not quiet:
             print(f"pid {pid}: store outside the heap - the broad scan found it")
@@ -326,7 +329,6 @@ def main():
     ap.add_argument("--pid", type=int, help="client pid (default: the biggest Wow.exe)")
     ap.add_argument("--watch", action="store_true", help="keep trying until the key is in place")
     ap.add_argument("--timeout", type=float, default=0, help="give up after this many seconds (0: forever)")
-    ap.add_argument("--all", action="store_true", help="also read regions above 512 MiB")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
 
@@ -357,7 +359,7 @@ def main():
             if pid not in announced and not args.quiet:
                 print(f"client: pid {pid} ({argv0})")
                 announced.add(pid)
-            result, message = attempt(pid, key_hex, group, args.all, args.quiet)
+            result, message = attempt(pid, key_hex, group, args.quiet)
             # the same message every second is noise
             if says.get(pid) != (result, message):
                 says[pid] = (result, message)

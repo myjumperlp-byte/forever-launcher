@@ -29,10 +29,14 @@ impl ProcessMemory {
 }
 
 /// A line of `/proc/<pid>/maps` as a region to scan. Everything the client can write is read: the anonymous heap, the
-/// writable data sections of its own mappings and shared ones (Wine keeps parts of a client's data in a file it maps),
-/// because the key store need not sit on the heap. Write-protected pages are skipped (the client writes its key there)
-/// and so are the kernel pages (`[vvar]`, `[vdso]`), which hold no client data. `private` says whether a write stays
-/// in this process: through a shared mapping it would also reach the file behind it.
+/// writable data sections of its own mappings and shared ones, because the key store need not sit on the heap.
+/// Write-protected pages are skipped (the client writes its key there) and so are the kernel pages (`[vvar]`,
+/// `[vdso]`), which hold no client data.
+///
+/// Wine is the reason this is not just inode 0: under Wine/Proton the client's memory - the key store included - is a
+/// memfd mapping (`/memfd:wine_anonymous`, or an unnamed mapping whose inode is not 0). It has no file on disk, so it
+/// is part of the fast pass and may be written, even when Wine mapped it shared. Only a mapping of a real path
+/// (`/games/_forever_/Wow.exe`) is file-backed in that sense.
 fn region_from_maps_line(line: &str) -> Option<Region> {
     let mut f = line.split_whitespace();
     let range = f.next()?;
@@ -45,13 +49,16 @@ fn region_from_maps_line(line: &str) -> Option<Region> {
         return None;
     }
     let (lo, hi) = range.split_once('-')?;
+    // Wine's own memory: a memfd by name, or an unnamed mapping with an inode of its own ("mapped, no file")
+    let scratch = if name.is_empty() { inode != "0" } else { name.contains("memfd") };
     Some(Region {
         lo: u64::from_str_radix(lo, 16).ok()?,
         hi: u64::from_str_radix(hi, 16).ok()?,
         private: perms.ends_with('p'),
         name: name.to_string(),
-        // inode 0 is anonymous memory (the heap); anything else is mapped from a file
-        backed: inode != "0",
+        // inode 0 is anonymous memory (the heap); anything else is mapped from something, a file or a memfd
+        backed: inode != "0" && !scratch,
+        scratch,
     })
 }
 
@@ -171,16 +178,35 @@ mod tests {
         )
         .unwrap();
         assert!(data.private);
-        assert!(data.backed, "a file-backed mapping is not part of the fast pass");
+        assert!(data.backed, "a mapping of a file on disk is not part of the fast pass");
+        assert!(!data.scratch);
         assert_eq!(data.name, "/games/_forever_/Wow.exe");
 
-        // shared: read, never written
+        // shared and mapped from a file on disk: read, never written
         let shared = region_from_maps_line(
             "7f2c2d000000-7f2c2d100000 rw-s 00000000 00:01 987                        /dev/shm/wine-heap",
         )
         .unwrap();
         assert!(!shared.private);
+        assert!(!shared.writable(), "writing it would reach the file behind it");
         assert!(shared.label().contains("rw-s"), "{}", shared.label());
+
+        // Wine's memfd: the client's own memory under Proton, where the key store sits. Not on disk, so it is part
+        // of the fast pass and may be written even when Wine mapped it shared.
+        let memfd = region_from_maps_line(
+            "7f2c2e000000-7f2c2e400000 rw-s 00000000 00:01 1234                       /memfd:wine_anonymous (deleted)",
+        )
+        .unwrap();
+        assert!(memfd.scratch);
+        assert!(!memfd.private);
+        assert!(!memfd.backed, "a memfd has no file on disk: it belongs to the fast pass");
+        assert!(memfd.writable());
+
+        // the same memory without a name: an inode of its own and no path
+        let unnamed = region_from_maps_line("7f2c2e400000-7f2c2e800000 rw-p 00000000 00:01 4321").unwrap();
+        assert!(unnamed.scratch);
+        assert!(!unnamed.backed);
+        assert!(unnamed.writable());
 
         // read-only pages cannot hold a key the client writes
         assert!(region_from_maps_line("7b4000000000-7b4000010000 r--p 00000000 00:2f 1234567 /games/_forever_/Wow.exe").is_none());

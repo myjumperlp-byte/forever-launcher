@@ -5,15 +5,22 @@
 //! `Network.EnterEncryptedModeRegionGroup` (8), so that entry gets the server's key. Same logic as the official
 //! forever-launcher-linux.py, except that the first padding byte is ignored (7f on Windows, 00 or 07 under Proton).
 //!
-//! Blizzard's keys change with client builds, so the table below is only the fast path: when it no longer matches
-//! (the live client since build 1.60.1.70790 ships its own table), the store is recognised by its structure alone —
-//! ids 1..12, the flags, the zero padding and twelve different keys that are not text. That keeps a client update
-//! from breaking the start until the launcher is rebuilt with the new keys.
+//! Blizzard's keys change with client builds, so the table below must not be what the search looks for: the live
+//! client since build 1.60.1.70790 ships its own table. The store is found by its entry ids instead - the first id
+//! (`01 00 00 00`, 4-byte aligned) marks a candidate, the block behind it has to hold ids 1..12 with twelve different
+//! keys that are not text. That is what the official forever-launcher-linux.py does, and it keeps a client update
+//! from breaking the start.
 //!
-//! The store is not necessarily in the anonymous heap: it can sit in a writable, file-backed mapping just as well.
-//! So every writable region is scanned, and each hit is logged with its region and distance (`key_store_at`), which
-//! tells a store that was never found apart from one that was found and could not be written. Only private
-//! mappings are written: a write through a shared one would also reach the file behind it.
+//! Under Wine/Proton the store sits in Wine's own memory: a memfd mapping (`/memfd:wine_anonymous`, or an unnamed
+//! mapping with an inode of its own), not in the anonymous heap (inode 0) it has on Windows. Launcher 1.3.8 looked
+//! at inode 0 alone and so never saw it; 1.4.0/1.4.1 read every region but only recognised a store by Blizzard's
+//! keys, or by the shape of the table in regions up to 32 MiB - and Wine's memfd mapping is bigger than that. So the
+//! store was never found on Linux. Every writable region is scanned now, with no size limit and without a key to
+//! look for, and each hit is logged with its region and distance (`key_store_at`), which tells a store that was
+//! never found apart from one that was found and could not be written.
+//!
+//! Written is every private mapping and Wine's memfd memory (`Region::writable`): a write through a mapping of a file
+//! on disk would also reach that file, but a memfd has no file behind it.
 
 #[cfg(not(windows))]
 mod lin;
@@ -50,14 +57,12 @@ const ENTRY: usize = 40;
 const COUNT: usize = 12;
 const BLOCK: usize = ENTRY * COUNT;
 const CHUNK: usize = 8 * 1024 * 1024;
-/// A region bigger than this is not scanned for the *shape* of the table (only for the shipped keys): the shape check
-/// tests every 4-byte offset, and a mapping of hundreds of megabytes would take seconds per pass. The store itself is
-/// a 480-byte array in a heap chunk, so a bigger region is not where it lives.
-const STRUCTURAL_MAX: u64 = 32 * 1024 * 1024;
-/// Pause between two heap passes while no store is known, and the slower one after `IDLE_AFTER`: a client whose
-/// table is never recognised must not keep a core busy for the whole session. A pass is short next to the world
-/// server's wait before `SMSG_ENTER_ENCRYPTED_MODE` (`Network.EnterEncryptedModeDelay`), so the store is still
-/// found in time.
+/// The first entry's id, little endian: every key store starts with it, so it is the one thing a scan can look for
+/// without knowing a key, a key value or where the store is.
+const FIRST_ID: [u8; 4] = [1, 0, 0, 0];
+/// Pause between two passes while no store is known, and the slower one after `IDLE_AFTER`: a client whose table is
+/// never recognised must not keep a core busy for the whole session. A pass is short next to the world server's wait
+/// before `SMSG_ENTER_ENCRYPTED_MODE` (`Network.EnterEncryptedModeDelay`), so the store is still found in time.
 const SCAN_PAUSE: Duration = Duration::from_millis(250);
 const SCAN_PAUSE_IDLE: Duration = Duration::from_secs(2);
 const IDLE_AFTER: Duration = Duration::from_secs(60);
@@ -68,16 +73,25 @@ pub struct Region {
     pub lo: u64,
     pub hi: u64,
     /// `true` for a private mapping: a write stays in this process. `false` for a shared one, where the write would
-    /// also reach the file behind it, so such a region is only read.
+    /// also reach the file behind it, so such a region is only read - unless it is Wine's own memory (see `scratch`).
     pub private: bool,
     /// The mapped file or kernel name (`/games/_forever_/Wow.exe`, `[heap]`), empty when anonymous.
     pub name: String,
-    /// `true` when the mapping is backed by a file (`Wow.exe`, `/dev/shm/wine-heap`). Such a region is read in the
-    /// second, slower pass only: see `scan_hot`.
+    /// `true` when the mapping is backed by a file on disk (`Wow.exe`, `/dev/shm/wine-heap`). Such a region is read in
+    /// the second, slower pass only: see `scan_hot`.
     pub backed: bool,
+    /// Wine's own memory: a memfd Wine maps for the client (the key store lives there under Proton), not a file on
+    /// disk. It belongs to the client process and is gone when it closes, so it may be written even when Wine mapped
+    /// it shared.
+    pub scratch: bool,
 }
 
 impl Region {
+    /// A store here may be written: private memory of the client, or Wine's memfd memory.
+    pub fn writable(&self) -> bool {
+        self.private || self.scratch
+    }
+
     /// `0x7f…-0x7f… rw-p /games/_forever_/Wow.exe`, for `launcher.log`.
     pub fn label(&self) -> String {
         let perm = if self.private { 'p' } else { 's' };
@@ -141,19 +155,12 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
 }
 
 /// An Ed25519 public key as it sits in the store: not zero, and not a readable string.
+///
+/// The test has to accept keys it has never seen, so it only rejects a block that is entirely printable text: the keys
+/// of the shipped table alone have 10 to 17 printable bytes each, and a limit like "at most 8" would have thrown the
+/// real table away.
 fn key_shaped(key: &[u8]) -> bool {
-    key.iter().any(|b| *b != 0) && key.iter().filter(|b| b.is_ascii_graphic()).count() <= 8
-}
-
-/// Cheap test on a candidate block: entry 1 at its start, entry 2 behind it, the flag, the padding and a key that is
-/// not text. A heap pass has millions of 4-byte aligned `1`s and only a handful of these, so the full check that
-/// follows stays cheap.
-fn looks_like_store_start(block: &[u8]) -> bool {
-    block[..4] == [1, 0, 0, 0]
-        && block[ENTRY..ENTRY + 4] == [2, 0, 0, 0]
-        && block[36] == EXPECTED_FLAGS[0]
-        && block[38..40] == [0, 0]
-        && key_shaped(&block[4..36])
+    key.iter().any(|b| *b != 0) && !key.iter().all(|b| (0x20..0x7f).contains(b))
 }
 
 impl Patcher {
@@ -165,105 +172,97 @@ impl Patcher {
         Ok(Self { keys: KNOWN_KEYS.iter().map(|k| hex32(k).unwrap()).collect(), new_key, group: region_group as usize })
     }
 
-    /// The table of the builds this launcher was written against.
-    fn exact_state(&self, mem: &dyn Memory, array: u64) -> State {
-        let Some(raw) = mem.read(array, BLOCK) else { return State::Invalid };
-        if raw.len() != BLOCK {
-            return State::Invalid;
-        }
-        for e in 0..COUNT {
-            let o = e * ENTRY;
-            if u32::from_le_bytes(raw[o..o + 4].try_into().unwrap()) != e as u32 + 1 {
-                return State::Invalid;
-            }
-            let key = &raw[o + 4..o + 36];
-            let ok = if e == self.group - 1 { key == self.keys[e] || key == self.new_key } else { key == self.keys[e] };
-            // raw[o + 37] is uninitialised padding: not checked
-            if !ok || raw[o + 36] != EXPECTED_FLAGS[e] || raw[o + 38..o + 40] != [0, 0] {
-                return State::Invalid;
-            }
-        }
-        let t = (self.group - 1) * ENTRY + 4;
-        if raw[t..t + 32] == self.new_key { State::Patched } else { State::Original }
-    }
-
-    /// Same store after a client update changed the keys: only the shape of the table is checked.
-    fn structural_state(&self, mem: &dyn Memory, array: u64) -> State {
-        let Some(raw) = mem.read(array, BLOCK) else { return State::Invalid };
-        if raw.len() != BLOCK {
-            return State::Invalid;
+    /// The state of a 480-byte block, when it is the client's key store.
+    ///
+    /// The block has to hold twelve entries numbered 1..12, each with a key that is not zero, not text and not one of
+    /// the others. Nothing else is required: the flag byte and the three padding bytes behind the key are
+    /// uninitialised in the client (7f, 00 and 07 have all been seen under Proton), and comparing them against the
+    /// shipped table is what made a client build with its own table unrecognisable. Ids and keys are enough - twelve
+    /// different 32-byte blobs at 40-byte strides happen nowhere else.
+    ///
+    /// Returned with the state: `true` when the block is the store of a build the shipped keys no longer describe.
+    /// The shipped table (when it still matches) says the block is known entry by entry, which only shows up in the
+    /// log.
+    fn state_of_block(&self, block: &[u8]) -> Option<(State, bool)> {
+        if block.len() != BLOCK {
+            return None;
         }
         let mut seen: HashSet<&[u8]> = HashSet::new();
         for e in 0..COUNT {
             let o = e * ENTRY;
-            if u32::from_le_bytes(raw[o..o + 4].try_into().unwrap()) != e as u32 + 1 {
-                return State::Invalid;
+            if u32::from_le_bytes(block[o..o + 4].try_into().unwrap()) != e as u32 + 1 {
+                return None;
             }
-            if raw[o + 36] != EXPECTED_FLAGS[e] || raw[o + 38..o + 40] != [0, 0] {
-                return State::Invalid;
-            }
-            let key = &raw[o + 4..o + 36];
+            let key = &block[o + 4..o + 36];
             if !key_shaped(key) || !seen.insert(key) {
-                return State::Invalid;
+                return None;
             }
         }
-        let t = (self.group - 1) * ENTRY + 4;
-        if raw[t..t + 32] == self.new_key { State::Patched } else { State::Original }
+        let at = (self.group - 1) * ENTRY + 4;
+        let state = if block[at..at + 32] == self.new_key { State::Patched } else { State::Original };
+        let shipped = (0..COUNT).all(|e| {
+            let o = e * ENTRY;
+            let key = &block[o + 4..o + 36];
+            let ok = if e == self.group - 1 { key == self.keys[e] || key == self.new_key } else { key == self.keys[e] };
+            // block[o + 37] is uninitialised padding: not checked
+            ok && block[o + 36] == EXPECTED_FLAGS[e] && block[o + 38..o + 40] == [0, 0]
+        });
+        Some((state, !shipped))
     }
 
-    /// One pass over every writable region. Stores are recognised by the shipped table when that still matches and —
-    /// when `structural` is set — by the shape of the table alone. Both are collected in the same pass: once the
-    /// structural check is on, a build that ships its own keys is patched in that pass, and a leftover copy of an
-    /// older table cannot hide the live one. The region of each hit is kept for the log.
-    fn scan(&self, mem: &dyn Memory, structural: bool) -> Vec<Found> {
-        self.scan_regions(mem, structural, &mem.regions())
+    /// The state of the store at `array`, read fresh from the client.
+    fn state(&self, mem: &dyn Memory, array: u64) -> State {
+        mem.read(array, BLOCK).and_then(|raw| self.state_of_block(&raw)).map_or(State::Invalid, |(state, _)| state)
     }
 
-    /// The pass that finds the store in the time the client gives: only the anonymous memory (the heap), which is
-    /// small and where the store has always been seen. Launcher 1.3.8 scanned nothing else. 1.4.0 widened the scan to
-    /// every writable region, file-backed and shared mappings included; on a client of a few gigabytes one such pass
-    /// takes longer than the seconds until the client checks its key, so the store was never patched in time and the
-    /// realm login ended with `server identity check failed regionGroup="8"` under Proton. The broad scan still runs,
-    /// but only after this one had two passes to find the store.
-    fn scan_hot(&self, mem: &dyn Memory, structural: bool) -> Vec<Found> {
+    /// One pass over every writable region.
+    fn scan(&self, mem: &dyn Memory) -> Vec<Found> {
+        self.scan_regions(mem, &mem.regions())
+    }
+
+    /// The pass that finds the store in the time the client gives: everything that is not mapped from a file on
+    /// disk - the anonymous heap and Wine's memfd memory, which is where the store sits under Proton. Launcher 1.3.8
+    /// scanned the heap alone (inode 0); under Wine that is empty, because Wine keeps the client's memory in a memfd
+    /// with an inode of its own, so the store was never looked at. Regions mapped from a real file stay with the
+    /// broad pass, which runs after this one had two passes to find the store.
+    fn scan_hot(&self, mem: &dyn Memory) -> Vec<Found> {
         let hot: Vec<Region> = mem.regions().into_iter().filter(|r| !r.backed).collect();
-        self.scan_regions(mem, structural, &hot)
+        self.scan_regions(mem, &hot)
     }
 
-    /// One pass over the given regions, smallest first: a store sits in a small mapping, so a pass that runs out of
-    /// time has at least looked at the likely places.
-    fn scan_regions(&self, mem: &dyn Memory, structural: bool, regions: &[Region]) -> Vec<Found> {
-        let needle = &self.keys[0];
-        let finder = memmem::Finder::new(needle);
+    /// One pass over the given regions, smallest first: a pass that runs out of time has at least looked at the
+    /// likely places.
+    ///
+    /// Found by the first entry's id, not by a key: the id is the only part of the table that does not change with
+    /// the client build. A candidate is checked against the bytes already read - a full key store is 480 bytes, so
+    /// it lies in one chunk (the chunks overlap by that much) and a hit costs no extra read.
+    fn scan_regions(&self, mem: &dyn Memory, regions: &[Region]) -> Vec<Found> {
+        let finder = memmem::Finder::new(&FIRST_ID);
         let mut found: Vec<Found> = Vec::new();
         let mut regions: Vec<&Region> = regions.iter().collect();
         regions.sort_by_key(|r| r.hi - r.lo);
         for region in regions {
             let (lo, hi) = (region.lo, region.hi);
-            let shape = structural && hi - lo <= STRUCTURAL_MAX;
             let mut off = lo;
+            let mut misses = 0;
             while off < hi {
                 let take = CHUNK.min((hi - off) as usize);
-                let Some(buf) = mem.read(off, take) else { break };
-                for i in finder.find_iter(&buf) {
-                    let hit = off + i as u64;
-                    if hit % 4 == 0 && hit >= 4 {
-                        let array = hit - 4;
-                        if let state @ (State::Original | State::Patched) = self.exact_state(mem, array) {
-                            found.push(Found { array, state, by_structure: false, region: region.clone() });
-                        }
+                let Some(buf) = mem.read(off, take) else {
+                    // a hole inside the mapping: step over it, do not abandon the rest of the region
+                    misses += 1;
+                    if misses > 64 {
+                        break;
                     }
-                }
-                if shape {
-                    let mut i = 0;
-                    while i + BLOCK <= buf.len() {
-                        if looks_like_store_start(&buf[i..i + BLOCK]) {
-                            let array = off + i as u64;
-                            if let state @ (State::Original | State::Patched) = self.structural_state(mem, array) {
-                                found.push(Found { array, state, by_structure: true, region: region.clone() });
-                            }
-                        }
-                        i += 4;
+                    off += 4096;
+                    continue;
+                };
+                misses = 0;
+                for i in finder.find_iter(&buf) {
+                    if (off + i as u64) % 4 != 0 || i + BLOCK > buf.len() {
+                        continue;
+                    }
+                    if let Some((state, by_structure)) = self.state_of_block(&buf[i..i + BLOCK]) {
+                        found.push(Found { array: off + i as u64, state, by_structure, region: region.clone() });
                     }
                 }
                 if take < CHUNK {
@@ -273,8 +272,7 @@ impl Patcher {
                 off += (CHUNK - BLOCK) as u64;
             }
         }
-        // the same store can be recognised both ways: the shipped table's verdict comes first
-        found.sort_by_key(|f| (f.array, f.by_structure));
+        found.sort_by_key(|f| f.array);
         found.dedup_by_key(|f| f.array);
         found
     }
@@ -301,14 +299,14 @@ impl Patcher {
         Err(t("memory_changed").into())
     }
 
-    /// Patches every private store that still holds a Blizzard key and returns the one to watch from now on. The
-    /// client can keep more than one array (a second copy of the table, or a second install in the same process);
-    /// every one of them passed the table check, so writing all of them is safe and beats leaving the client without
-    /// the key. A store in a shared mapping is left alone: the write would reach the file behind it.
+    /// Patches every store that still holds a Blizzard key and returns the one to watch from now on. The client can
+    /// keep more than one array (a second copy of the table, or a second install in the same process); every one of
+    /// them passed the table check, so writing all of them is safe and beats leaving the client without the key. A
+    /// store in a mapping of a file on disk is left alone: the write would reach the file behind it.
     fn patch_all(&self, mem: &dyn Memory, stores: &[Found]) -> Result<u64, String> {
         let mut watched = None;
         let mut failure = None;
-        for f in stores.iter().filter(|f| f.region.private) {
+        for f in stores.iter().filter(|f| f.region.writable()) {
             if f.state == State::Patched {
                 watched.get_or_insert(f.array);
                 continue;
@@ -330,18 +328,16 @@ impl Patcher {
     /// is found before the real game process).
     pub fn watch(&self, mut mem: Box<dyn Memory>, mut switch: impl FnMut(&dyn Memory) -> Option<Box<dyn Memory>>,
                  mut emit: impl FnMut(Event)) {
-        // (store, recognised by structure only)
-        let mut store: Option<(u64, bool)> = None;
+        // the store found last: re-read every pass, because the client rebuilds it at every login
+        let mut store: Option<u64> = None;
         let mut last_switch = Instant::now();
         let started = Instant::now();
         let mut said_waiting = false;
         let mut said_missing = false;
         let mut said_shared = false;
-        // the broad pass over every writable region is expensive, the heap pass is not: two heap passes first
+        // the broad pass over every writable region is expensive, the fast one is not: two fast passes first
         let mut broad = false;
         let mut hot_passes = 0u32;
-        // set once a pass found no store by the shipped table: the next passes check the structure too
-        let mut structural = false;
         loop {
             if !mem.alive() {
                 if let Some(other) = switch(mem.as_ref()) {
@@ -351,10 +347,11 @@ impl Patcher {
                 emit(Event::Closed);
                 return;
             }
-            if let Some((array, structural)) = store {
-                let state = if structural { self.structural_state(mem.as_ref(), array) } else { self.exact_state(mem.as_ref(), array) };
-                match state {
-                    State::Patched => std::thread::sleep(Duration::from_secs(2)),
+            if let Some(array) = store {
+                match self.state(mem.as_ref(), array) {
+                    // the client rebuilt or cleared the entry: patch it again as soon as it is back, not seconds
+                    // later - the world server waits only Network.EnterEncryptedModeDelay (1.5 s) after the login
+                    State::Patched => std::thread::sleep(SCAN_PAUSE),
                     State::Original => match self.patch(mem.as_ref(), array) {
                         Ok(()) => {
                             emit(Event::Log(t("key_restored").into()));
@@ -379,9 +376,8 @@ impl Patcher {
                     mem = other;
                 }
             }
-            let stores = if broad { self.scan(mem.as_ref(), structural) } else { self.scan_hot(mem.as_ref(), structural) };
+            let stores = if broad { self.scan(mem.as_ref()) } else { self.scan_hot(mem.as_ref()) };
             if stores.is_empty() {
-                structural = true;
                 hot_passes += 1;
                 if !broad && hot_passes >= 2 {
                     broad = true;
@@ -398,30 +394,28 @@ impl Patcher {
                 std::thread::sleep(if started.elapsed() > IDLE_AFTER { SCAN_PAUSE_IDLE } else { SCAN_PAUSE });
                 continue;
             }
-            // a build whose table the shipped keys no longer describe needs the structural check in every pass
-            structural = !stores.iter().any(|f| !f.by_structure);
-            let (private, shared): (Vec<Found>, Vec<Found>) = stores.into_iter().partition(|f| f.region.private);
-            if !shared.is_empty() && !said_shared {
-                for f in &shared {
+            let (writable, read_only): (Vec<Found>, Vec<Found>) = stores.into_iter().partition(|f| f.region.writable());
+            if !read_only.is_empty() && !said_shared {
+                for f in &read_only {
                     emit(Event::Log(tf("key_store_shared", &[&f.whereabouts()])));
                 }
                 said_shared = true;
             }
-            if private.is_empty() {
+            if writable.is_empty() {
                 std::thread::sleep(SCAN_PAUSE);
                 continue;
             }
-            match self.patch_all(mem.as_ref(), &private) {
+            match self.patch_all(mem.as_ref(), &writable) {
                 Ok(array) => {
-                    for f in &private {
+                    for f in &writable {
                         emit(Event::Log(tf("key_store_at", &[&f.whereabouts()])));
                     }
                     emit(Event::Log(tf("key_written", &[&self.group])));
-                    if private.len() > 1 {
-                        emit(Event::Log(tf("many_key_stores_patched", &[&private.len()])));
+                    if writable.len() > 1 {
+                        emit(Event::Log(tf("many_key_stores_patched", &[&writable.len()])));
                     }
                     emit(Event::Ready);
-                    store = Some((array, private.iter().any(|f| f.array == array && f.by_structure)));
+                    store = Some(array);
                 }
                 Err(e) => emit(Event::Log(tf("key_write_retry", &[&e]))),
             }
@@ -436,8 +430,7 @@ mod tests {
 
     const BASE: u64 = 0x10_0000;
 
-    /// A fake client: byte `i` at `BASE + i`, and the regions it is made of. `with_stores` keeps two key stores in
-    /// one private region at 0x100 and 0x800.
+    /// A fake client: byte `i` at `BASE + i`, and the regions it is made of.
     struct Heap {
         data: RefCell<Vec<u8>>,
         /// (lo, hi, private, name) as byte offsets into `data`
@@ -451,6 +444,16 @@ mod tests {
             data[o + 4..o + 36].copy_from_slice(&keys[e]);
             data[o + 36] = EXPECTED_FLAGS[e];
             data[o + 37] = 0x7f; // uninitialised padding byte: not checked
+        }
+    }
+
+    /// Same store, but with the flag and padding bytes the client leaves behind under Wine.
+    fn write_store_with_junk_bytes(data: &mut [u8], offset: usize, keys: &[[u8; 32]], junk: u8) {
+        for e in 0..COUNT {
+            let o = offset + e * ENTRY;
+            data[o..o + 4].copy_from_slice(&(e as u32 + 1).to_le_bytes());
+            data[o + 4..o + 36].copy_from_slice(&keys[e]);
+            data[o + 36..o + 40].fill(junk);
         }
     }
 
@@ -475,12 +478,17 @@ mod tests {
         fn regions(&self) -> Vec<Region> {
             self.regions
                 .iter()
-                .map(|(lo, hi, private, name)| Region {
-                    lo: BASE + *lo as u64,
-                    hi: BASE + *hi as u64,
-                    private: *private,
-                    name: name.to_string(),
-                    backed: name.starts_with('/'),
+                .map(|(lo, hi, private, name)| {
+                    // the memfd Wine maps for the client: not on disk, so not part of the slow pass
+                    let memfd = name.contains("memfd");
+                    Region {
+                        lo: BASE + *lo as u64,
+                        hi: BASE + *hi as u64,
+                        private: *private,
+                        name: name.to_string(),
+                        backed: name.starts_with('/') && !memfd,
+                        scratch: memfd,
+                    }
                 })
                 .collect()
         }
@@ -496,7 +504,7 @@ mod tests {
 
         fn write(&self, addr: u64, bytes: &[u8]) -> bool {
             let mut data = self.data.borrow_mut();
-            let Ok(start) = usize::try_from(addr - BASE) else { return false };
+            let Ok(start) = usize::try_from(addr - BASE) else { return false; };
             let end = start + bytes.len();
             if end > data.len() {
                 return false;
@@ -527,43 +535,58 @@ mod tests {
     }
 
     #[test]
-    fn patches_every_store_the_table_finds() {
+    fn patches_every_store_the_shipped_table_finds() {
         let p = patcher("AB");
         let heap = Heap::with_stores(&shipped_keys());
-        let stores = p.scan(&heap, false);
+        let stores = p.scan(&heap);
         assert_eq!(stores.len(), 2, "{stores:?}");
         assert!(stores.iter().all(|f| !f.by_structure), "{stores:?}");
 
         let watched = p.patch_all(&heap, &stores).unwrap();
         assert_eq!(watched, BASE + 0x100);
 
-        let after = p.scan(&heap, false);
+        let after = p.scan(&heap);
         assert_eq!(after.len(), 2, "{after:?}");
         assert!(after.iter().all(|f| f.state == State::Patched), "{after:?}");
     }
 
     #[test]
-    fn finds_a_new_table_by_structure_only() {
+    fn finds_a_table_the_client_ships_itself() {
+        // build 71139 no longer ships Blizzard's keys: only the ids of the table are known
         let p = patcher("CD");
         let heap = Heap::with_stores(&new_keys(1));
 
-        let shipped = p.scan(&heap, false);
-        assert!(shipped.is_empty(), "the shipped table must not match: {shipped:?}");
-
-        let stores = p.scan(&heap, true);
+        let stores = p.scan(&heap);
         assert_eq!(stores.len(), 2, "{stores:?}");
         assert!(stores.iter().all(|f| f.by_structure), "{stores:?}");
         assert!(stores.iter().all(|f| f.state == State::Original), "{stores:?}");
 
         p.patch_all(&heap, &stores).unwrap();
-        let after = p.scan(&heap, true);
+        let after = p.scan(&heap);
         assert!(after.iter().all(|f| f.state == State::Patched), "{after:?}");
     }
 
     #[test]
+    fn finds_a_table_whose_flag_and_padding_bytes_are_junk() {
+        // under Wine the bytes behind the key are whatever was in the memory before: the table must not be
+        // rejected because of them
+        let p = patcher("CD");
+        let mut data = vec![0u8; 0x1000];
+        write_store_with_junk_bytes(&mut data, 0x100, &new_keys(0x80), 0x07);
+        let heap = Heap { data: RefCell::new(data), regions: vec![(0, 0x1000, true, "")] };
+
+        let stores = p.scan(&heap);
+        assert_eq!(stores.len(), 1, "{stores:?}");
+        assert_eq!(stores[0].state, State::Original, "{stores:?}");
+
+        p.patch_all(&heap, &stores).unwrap();
+        assert_eq!(p.scan(&heap)[0].state, State::Patched);
+    }
+
+    #[test]
     fn one_pass_finds_an_old_copy_and_the_live_table() {
-        // a leftover copy of an older table (the shipped keys) next to the one the current client build ships: the
-        // structural check has to run in the same pass, not only after a pass that found nothing
+        // a leftover copy of an older table (the shipped keys) next to the one the current client build ships: both
+        // are found in the same pass
         let p = patcher("EF");
         let keys = new_keys(0x80);
         let mut data = vec![0u8; 0x1000];
@@ -571,51 +594,67 @@ mod tests {
         write_store(&mut data, 0x800, &keys);
         let heap = Heap { data: RefCell::new(data), regions: vec![(0, 0x1000, true, "")] };
 
-        let stores = p.scan(&heap, true);
+        let stores = p.scan(&heap);
         assert_eq!(stores.len(), 2, "{stores:?}");
         assert!(!stores[0].by_structure && stores[0].array == BASE + 0x100, "{stores:?}");
         assert!(stores[1].by_structure && stores[1].array == BASE + 0x800, "{stores:?}");
 
         p.patch_all(&heap, &stores).unwrap();
-        let after = p.scan(&heap, true);
+        let after = p.scan(&heap);
         assert!(after.iter().all(|f| f.state == State::Patched), "{after:?}");
     }
 
     #[test]
     fn the_fast_pass_finds_a_store_on_the_heap() {
-        // what 1.3.8 did and what has to happen first again: the heap only, and in milliseconds
         let p = patcher("CD");
         let heap = Heap::with_store_in(&new_keys(0x80), 0x100, vec![(0, 0x1000, true, "")]);
-        assert_eq!(p.scan_hot(&heap, true).len(), 1);
+        assert_eq!(p.scan_hot(&heap).len(), 1);
     }
 
     #[test]
-    fn the_fast_pass_skips_file_backed_regions() {
-        // a store that only sits in the client's own data section must not stop the fast pass from finishing: the
-        // pass is over anonymous memory alone, the broad scan picks it up afterwards
+    fn the_fast_pass_skips_a_mapping_of_a_file_on_disk() {
+        // the client's own data section: read by the broad pass, not by the fast one
         let p = patcher("CD");
         let heap = Heap::with_store_in(&new_keys(0x80), 0x100, vec![(0, 0x1000, true, "/games/_forever_/Wow.exe")]);
-        assert!(p.scan_hot(&heap, true).is_empty(), "the fast pass must stay on anonymous memory");
-        assert_eq!(p.scan(&heap, true).len(), 1);
+        assert!(p.scan_hot(&heap).is_empty(), "the fast pass must stay off file-backed mappings");
+        assert_eq!(p.scan(&heap).len(), 1);
     }
 
     #[test]
     fn scans_a_file_backed_region_too() {
-        // writable, but mapped from the client's own file: the old heap-only pass never looked there
         let p = patcher("CD");
         let heap = Heap::with_store_in(&new_keys(0x80), 0x100, vec![(0, 0x1000, true, "/games/_forever_/Wow.exe")]);
-        let stores = p.scan(&heap, true);
+        let stores = p.scan(&heap);
         assert_eq!(stores.len(), 1, "{stores:?}");
         assert_eq!(stores[0].region.name, "/games/_forever_/Wow.exe", "{stores:?}");
         assert!(stores[0].whereabouts().contains("rw-p /games/_forever_/Wow.exe"), "{}", stores[0].whereabouts());
 
         p.patch_all(&heap, &stores).unwrap();
-        assert_eq!(p.scan(&heap, true)[0].state, State::Patched);
+        assert_eq!(p.scan(&heap)[0].state, State::Patched);
     }
 
     #[test]
-    fn a_shared_mapping_is_read_but_not_written() {
-        // 0x0..0x900 private, 0x900..0x1000 shared: writing there would reach the file behind it
+    fn finds_and_patches_the_store_in_wines_memfd_mapping() {
+        // the case this launcher never handled on Linux: under Proton the store sits in Wine's memfd mapping - no
+        // inode 0, so not the heap, and out of reach of a scan that only knows Blizzard's keys
+        let p = patcher("CD");
+        let heap = Heap::with_store_in(
+            &new_keys(0x80),
+            0x100,
+            vec![(0, 0x1000, false, "/memfd:wine_anonymous (deleted)")],
+        );
+
+        let stores = p.scan_hot(&heap);
+        assert_eq!(stores.len(), 1, "the fast pass has to read Wine's own memory: {stores:?}");
+        assert!(stores[0].region.writable(), "Wine's memfd may be written: {stores:?}");
+
+        p.patch_all(&heap, &stores).unwrap();
+        assert_eq!(p.scan_hot(&heap)[0].state, State::Patched);
+    }
+
+    #[test]
+    fn a_shared_mapping_of_a_file_is_read_but_not_written() {
+        // 0x0..0x900 private, 0x900..0x1000 shared and mapped from a file on disk: writing there would change it
         let p = patcher("9A");
         let heap = Heap::with_store_in(
             &new_keys(0x80),
@@ -623,13 +662,43 @@ mod tests {
             vec![(0, 0x900, true, "[heap]"), (0x900, 0x1000, false, "/dev/shm/wine-heap")],
         );
 
-        let stores = p.scan(&heap, true);
+        let stores = p.scan(&heap);
         assert_eq!(stores.len(), 1, "{stores:?}");
         assert!(!stores[0].region.private, "{stores:?}");
+        assert!(!stores[0].region.writable(), "{stores:?}");
         assert!(stores[0].whereabouts().contains("rw-s "), "{}", stores[0].whereabouts());
 
-        assert!(p.patch_all(&heap, &stores).is_err(), "nothing private to write");
-        let after = p.scan(&heap, true);
-        assert_eq!(after[0].state, State::Original, "the shared mapping must stay untouched");
+        assert!(p.patch_all(&heap, &stores).is_err(), "nothing to write");
+        let after = p.scan(&heap);
+        assert_eq!(after[0].state, State::Original, "the file-backed mapping must stay untouched");
+    }
+
+    #[test]
+    fn finds_the_store_in_a_mapping_larger_than_the_old_size_limit() {
+        // Wine's memfd mapping for the client is far bigger than the 32 MiB the shape check used to stop at
+        let p = patcher("CD");
+        let size = 40 * 1024 * 1024;
+        let offset = size - 0x1000;
+        let mut data = vec![0u8; size];
+        write_store(&mut data, offset, &new_keys(0x80));
+        let heap = Heap {
+            data: RefCell::new(data),
+            regions: vec![(0, size, false, "/memfd:wine_anonymous (deleted)")],
+        };
+
+        let stores = p.scan_hot(&heap);
+        assert_eq!(stores.len(), 1, "{stores:?}");
+        assert_eq!(stores[0].array, BASE + offset as u64, "{stores:?}");
+        p.patch_all(&heap, &stores).unwrap();
+        assert_eq!(p.scan_hot(&heap)[0].state, State::Patched);
+    }
+
+    #[test]
+    fn a_block_that_only_has_the_first_id_is_not_a_store() {
+        // a heap full of the number 1: the marker alone must never be taken for the table
+        let p = patcher("CD");
+        let data: Vec<u8> = 1u32.to_le_bytes().repeat(0x1000 / 4);
+        let heap = Heap { data: RefCell::new(data), regions: vec![(0, 0x1000, true, "")] };
+        assert!(p.scan(&heap).is_empty());
     }
 }

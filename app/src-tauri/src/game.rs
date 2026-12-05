@@ -40,6 +40,14 @@ const LAUNCH_OPTIONS: [&str; 2] = [
 pub fn write_wtf(settings: &Settings) -> Result<(), String> {
     let dir = Path::new(&settings.game_dir).join("WTF");
     std::fs::create_dir_all(&dir).map_err(|e| tf("wtf_folder", &[&e]))?;
+    // a read-only WTF (or a read-only bindings-cache.wtf inside it) is what silently kills keybinds, see
+    // `make_writable`
+    let freed = make_writable(&dir);
+    if freed > 0 {
+        crate::config::log_line(format!(
+            "wtf: {freed} read-only item(s) made writable (the client cannot save keybinds otherwise)"
+        ));
+    }
     let languages = crate::config::installed_languages(Path::new(&settings.game_dir));
     // the installed language wins over the saved one; without `.build.info` the saved value is all we know
     let text = languages
@@ -50,6 +58,44 @@ pub fn write_wtf(settings: &Settings) -> Result<(), String> {
     // both stay writable: the client saves settings, keybinds and macros there
     write_portal(&dir, settings, BASE_WTF, text.as_deref(), audio.as_deref())?;
     write_portal(&dir, settings, WTF_NAME, text.as_deref(), audio.as_deref())
+}
+
+/// The client saves keybinds, macros and interface settings into its WTF folder and drops every write it cannot make.
+/// A read-only `WTF`, or a single read-only `bindings-cache.wtf` inside it, therefore leaves the player with the
+/// defaults: the binds look right until the next loading screen and are gone afterwards - and a player who never
+/// restarts the client sees it "reset itself" in the middle of the session. Older launcher builds made the folder
+/// read-only on purpose, and a game folder copied from a read-only source keeps the flag.
+///
+/// Every start clears that flag (Windows attribute, Unix mode) down to the character folders and returns how many
+/// entries had to be changed, for `launcher.log`.
+fn make_writable(dir: &Path) -> usize {
+    let mut changed = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    // WTF/Account/<account>/<realm>/<character> is the deepest place a setting can sit
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() && stack.len() < 8 {
+                stack.push(path.clone());
+            }
+            if !meta.permissions().readonly() {
+                continue;
+            }
+            let mut perms = meta.permissions();
+            perms.set_readonly(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                perms.set_mode(if meta.is_dir() { 0o755 } else { 0o644 });
+            }
+            if std::fs::set_permissions(&path, perms).is_ok() {
+                changed += 1;
+            }
+        }
+    }
+    changed
 }
 
 fn write_portal(

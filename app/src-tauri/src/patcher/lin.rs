@@ -39,7 +39,7 @@ fn region_from_maps_line(line: &str) -> Option<Region> {
     let perms = f.next()?;
     let _offset = f.next()?;
     let _dev = f.next()?;
-    let _inode = f.next()?;
+    let inode = f.next()?;
     let name = f.next().unwrap_or("");
     if !perms.starts_with("rw") || name.starts_with("[v") {
         return None;
@@ -50,6 +50,8 @@ fn region_from_maps_line(line: &str) -> Option<Region> {
         hi: u64::from_str_radix(hi, 16).ok()?,
         private: perms.ends_with('p'),
         name: name.to_string(),
+        // inode 0 is anonymous memory (the heap); anything else is mapped from a file
+        backed: inode != "0",
     })
 }
 
@@ -159,6 +161,7 @@ mod tests {
     fn takes_every_writable_region_of_the_client() {
         let heap = region_from_maps_line("7f2c2c000000-7f2c2c021000 rw-p 00000000 00:00 0                          [heap]").unwrap();
         assert!(heap.private);
+        assert!(!heap.backed, "the heap is anonymous memory");
         assert_eq!((heap.lo, heap.hi, heap.name.as_str()), (0x7f2c2c000000, 0x7f2c2c021000, "[heap]"));
         assert_eq!(heap.label(), "0x7f2c2c000000-0x7f2c2c021000 rw-p [heap]");
 
@@ -168,6 +171,7 @@ mod tests {
         )
         .unwrap();
         assert!(data.private);
+        assert!(data.backed, "a file-backed mapping is not part of the fast pass");
         assert_eq!(data.name, "/games/_forever_/Wow.exe");
 
         // shared: read, never written

@@ -60,7 +60,15 @@ impl Memory for ProcessMemory {
             }
             let base = info.BaseAddress as usize;
             if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE && info.Protect == PAGE_READWRITE {
-                out.push(Region { lo: base as u64, hi: (base + info.RegionSize) as u64, private: true, name: String::new() });
+                out.push(Region {
+                    lo: base as u64,
+                    hi: (base + info.RegionSize) as u64,
+                    private: true,
+                    name: String::new(),
+                    // MEM_PRIVATE only: Windows has no file-backed writable regions in this list, so every region is
+                    // part of the fast pass
+                    backed: false,
+                });
             }
             let next = base.saturating_add(info.RegionSize);
             if next <= addr {

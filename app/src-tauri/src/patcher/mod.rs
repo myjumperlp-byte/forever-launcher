@@ -50,6 +50,10 @@ const ENTRY: usize = 40;
 const COUNT: usize = 12;
 const BLOCK: usize = ENTRY * COUNT;
 const CHUNK: usize = 8 * 1024 * 1024;
+/// A region bigger than this is not scanned for the *shape* of the table (only for the shipped keys): the shape check
+/// tests every 4-byte offset, and a mapping of hundreds of megabytes would take seconds per pass. The store itself is
+/// a 480-byte array in a heap chunk, so a bigger region is not where it lives.
+const STRUCTURAL_MAX: u64 = 32 * 1024 * 1024;
 /// Pause between two heap passes while no store is known, and the slower one after `IDLE_AFTER`: a client whose
 /// table is never recognised must not keep a core busy for the whole session. A pass is short next to the world
 /// server's wait before `SMSG_ENTER_ENCRYPTED_MODE` (`Network.EnterEncryptedModeDelay`), so the store is still
@@ -68,6 +72,9 @@ pub struct Region {
     pub private: bool,
     /// The mapped file or kernel name (`/games/_forever_/Wow.exe`, `[heap]`), empty when anonymous.
     pub name: String,
+    /// `true` when the mapping is backed by a file (`Wow.exe`, `/dev/shm/wine-heap`). Such a region is read in the
+    /// second, slower pass only: see `scan_hot`.
+    pub backed: bool,
 }
 
 impl Region {
@@ -209,11 +216,31 @@ impl Patcher {
     /// structural check is on, a build that ships its own keys is patched in that pass, and a leftover copy of an
     /// older table cannot hide the live one. The region of each hit is kept for the log.
     fn scan(&self, mem: &dyn Memory, structural: bool) -> Vec<Found> {
+        self.scan_regions(mem, structural, &mem.regions())
+    }
+
+    /// The pass that finds the store in the time the client gives: only the anonymous memory (the heap), which is
+    /// small and where the store has always been seen. Launcher 1.3.8 scanned nothing else. 1.4.0 widened the scan to
+    /// every writable region, file-backed and shared mappings included; on a client of a few gigabytes one such pass
+    /// takes longer than the seconds until the client checks its key, so the store was never patched in time and the
+    /// realm login ended with `server identity check failed regionGroup="8"` under Proton. The broad scan still runs,
+    /// but only after this one had two passes to find the store.
+    fn scan_hot(&self, mem: &dyn Memory, structural: bool) -> Vec<Found> {
+        let hot: Vec<Region> = mem.regions().into_iter().filter(|r| !r.backed).collect();
+        self.scan_regions(mem, structural, &hot)
+    }
+
+    /// One pass over the given regions, smallest first: a store sits in a small mapping, so a pass that runs out of
+    /// time has at least looked at the likely places.
+    fn scan_regions(&self, mem: &dyn Memory, structural: bool, regions: &[Region]) -> Vec<Found> {
         let needle = &self.keys[0];
         let finder = memmem::Finder::new(needle);
         let mut found: Vec<Found> = Vec::new();
-        for region in mem.regions() {
+        let mut regions: Vec<&Region> = regions.iter().collect();
+        regions.sort_by_key(|r| r.hi - r.lo);
+        for region in regions {
             let (lo, hi) = (region.lo, region.hi);
+            let shape = structural && hi - lo <= STRUCTURAL_MAX;
             let mut off = lo;
             while off < hi {
                 let take = CHUNK.min((hi - off) as usize);
@@ -227,7 +254,7 @@ impl Patcher {
                         }
                     }
                 }
-                if structural {
+                if shape {
                     let mut i = 0;
                     while i + BLOCK <= buf.len() {
                         if looks_like_store_start(&buf[i..i + BLOCK]) {
@@ -310,6 +337,9 @@ impl Patcher {
         let mut said_waiting = false;
         let mut said_missing = false;
         let mut said_shared = false;
+        // the broad pass over every writable region is expensive, the heap pass is not: two heap passes first
+        let mut broad = false;
+        let mut hot_passes = 0u32;
         // set once a pass found no store by the shipped table: the next passes check the structure too
         let mut structural = false;
         loop {
@@ -349,14 +379,19 @@ impl Patcher {
                     mem = other;
                 }
             }
-            let stores = self.scan(mem.as_ref(), structural);
+            let stores = if broad { self.scan(mem.as_ref(), structural) } else { self.scan_hot(mem.as_ref(), structural) };
             if stores.is_empty() {
                 structural = true;
+                hot_passes += 1;
+                if !broad && hot_passes >= 2 {
+                    broad = true;
+                    emit(Event::Log(t("key_store_broad_scan").into()));
+                }
                 if !said_waiting {
                     emit(Event::Log(t("waiting_realm").into()));
                     said_waiting = true;
                 }
-                if !said_missing && started.elapsed() > Duration::from_secs(3) {
+                if !said_missing && broad && started.elapsed() > Duration::from_secs(3) {
                     emit(Event::Log(t("key_store_missing").into()));
                     said_missing = true;
                 }
@@ -445,6 +480,7 @@ mod tests {
                     hi: BASE + *hi as u64,
                     private: *private,
                     name: name.to_string(),
+                    backed: name.starts_with('/'),
                 })
                 .collect()
         }
@@ -543,6 +579,24 @@ mod tests {
         p.patch_all(&heap, &stores).unwrap();
         let after = p.scan(&heap, true);
         assert!(after.iter().all(|f| f.state == State::Patched), "{after:?}");
+    }
+
+    #[test]
+    fn the_fast_pass_finds_a_store_on_the_heap() {
+        // what 1.3.8 did and what has to happen first again: the heap only, and in milliseconds
+        let p = patcher("CD");
+        let heap = Heap::with_store_in(&new_keys(0x80), 0x100, vec![(0, 0x1000, true, "")]);
+        assert_eq!(p.scan_hot(&heap, true).len(), 1);
+    }
+
+    #[test]
+    fn the_fast_pass_skips_file_backed_regions() {
+        // a store that only sits in the client's own data section must not stop the fast pass from finishing: the
+        // pass is over anonymous memory alone, the broad scan picks it up afterwards
+        let p = patcher("CD");
+        let heap = Heap::with_store_in(&new_keys(0x80), 0x100, vec![(0, 0x1000, true, "/games/_forever_/Wow.exe")]);
+        assert!(p.scan_hot(&heap, true).is_empty(), "the fast pass must stay on anonymous memory");
+        assert_eq!(p.scan(&heap, true).len(), 1);
     }
 
     #[test]

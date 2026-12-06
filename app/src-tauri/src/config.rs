@@ -191,6 +191,9 @@ fn log_context() -> &'static LogContext {
 }
 
 /// This start's session id: the macOS keypatch library gets it and writes it into every `keypatch.log` line.
+/// macOS only: no other build hands the id to code outside the launcher (the Windows log lines take it from
+/// `log_prefix` directly), and a getter no build calls is a warning in every other build.
+#[cfg(target_os = "macos")]
 pub fn session_id() -> &'static str {
     &log_context().session
 }

@@ -298,6 +298,16 @@ enum Next {
     GiveUp,
 }
 
+/// Pause before the next login pass: 50 ms while the client is still starting, the slow one after `IDLE_AFTER`, so
+/// a client that never builds a store does not keep a core busy for the rest of the session.
+fn login_pause(started: Instant) -> Duration {
+    if started.elapsed() > IDLE_AFTER {
+        SCAN_PAUSE_IDLE
+    } else {
+        LOGIN_PAUSE
+    }
+}
+
 fn next_step(report: &PatchReport, strict: bool, elapsed: Duration, found: usize) -> Next {
     // a patched store is not a write: the pass carries on and only `complete()` may call it a success
     if !report.patched.is_empty() {
@@ -315,13 +325,12 @@ fn next_step(report: &PatchReport, strict: bool, elapsed: Duration, found: usize
     }
 }
 
-/// One place in the client that holds the key store.
+/// One place in the client that holds the key store. Whether the table was recognised by its shape alone
+/// (`state_of_block`'s second value) is only of interest to the tests, so it is not carried here.
 #[derive(Clone, Debug)]
 struct Found {
     array: u64,
     state: State,
-    /// Recognised by the shape of the table alone, because the client no longer ships the keys below.
-    by_structure: bool,
     region: Region,
 }
 
@@ -553,8 +562,8 @@ impl Patcher {
                     if (off + i as u64) % 4 != 0 || i + BLOCK > buf.len() {
                         continue;
                     }
-                    if let Some((state, by_structure)) = self.state_of_block(&buf[i..i + BLOCK]) {
-                        found.push(Found { array: off + i as u64, state, by_structure, region: region.clone() });
+                    if let Some((state, _)) = self.state_of_block(&buf[i..i + BLOCK]) {
+                        found.push(Found { array: off + i as u64, state, region: region.clone() });
                     }
                 }
                 if take < CHUNK {
@@ -926,7 +935,7 @@ impl Patcher {
                     emit(Event::Failed(message));
                     return;
                 }
-                std::thread::sleep(if started.elapsed() > IDLE_AFTER { SCAN_PAUSE_IDLE } else { LOGIN_PAUSE });
+                std::thread::sleep(login_pause(started));
                 continue;
             }
             // the client is stopped only for the write and started again right after it (see `SuspendGuard`), so a
@@ -986,7 +995,7 @@ impl Patcher {
                 }
                 Next::Continue if report.patched.is_empty() => {
                     // nothing was refused, only stores we may not write: nothing to retry
-                    std::thread::sleep(if started.elapsed() > IDLE_AFTER { SCAN_PAUSE_IDLE } else { LOGIN_PAUSE });
+                    std::thread::sleep(login_pause(started));
                     continue;
                 }
                 Next::Continue => {}
@@ -1156,6 +1165,11 @@ mod tests {
         Patcher::new(&key_byte.repeat(32), 8).unwrap()
     }
 
+    /// `state_of_block` at a byte offset of `heap`: the state, and whether the table was recognised by its shape alone.
+    fn state_at(p: &Patcher, heap: &Heap, offset: usize) -> (State, bool) {
+        p.state_of_block(&heap.data.borrow()[offset..offset + BLOCK]).unwrap()
+    }
+
     fn shipped_keys() -> Vec<[u8; 32]> {
         KNOWN_KEYS.iter().map(|k| hex32(k).unwrap()).collect()
     }
@@ -1170,7 +1184,8 @@ mod tests {
         let heap = Heap::with_stores(&shipped_keys());
         let stores = p.scan(&heap);
         assert_eq!(stores.len(), 2, "{stores:?}");
-        assert!(stores.iter().all(|f| !f.by_structure), "{stores:?}");
+        assert_eq!(state_at(&p, &heap, 0x100), (State::Original, false));
+        assert_eq!(state_at(&p, &heap, 0x800), (State::Original, false));
 
         let report = p.patch_all(&heap, &stores, PatchMode::AlreadySuspended);
         assert_eq!(report.patched, vec![BASE + 0x100, BASE + 0x800], "{report:?}");
@@ -1189,8 +1204,9 @@ mod tests {
 
         let stores = p.scan(&heap);
         assert_eq!(stores.len(), 2, "{stores:?}");
-        assert!(stores.iter().all(|f| f.by_structure), "{stores:?}");
         assert!(stores.iter().all(|f| f.state == State::Original), "{stores:?}");
+        assert_eq!(state_at(&p, &heap, 0x100), (State::Original, true));
+        assert_eq!(state_at(&p, &heap, 0x800), (State::Original, true));
 
         let report = p.patch_all(&heap, &stores, PatchMode::AlreadySuspended);
         assert_eq!(report.patched.len(), 2, "{report:?}");
@@ -1231,8 +1247,10 @@ mod tests {
 
         let stores = p.scan(&heap);
         assert_eq!(stores.len(), 2, "{stores:?}");
-        assert!(!stores[0].by_structure && stores[0].array == BASE + 0x100, "{stores:?}");
-        assert!(stores[1].by_structure && stores[1].array == BASE + 0x800, "{stores:?}");
+        assert_eq!(stores[0].array, BASE + 0x100, "{stores:?}");
+        assert_eq!(state_at(&p, &heap, 0x100), (State::Original, false));
+        assert_eq!(stores[1].array, BASE + 0x800, "{stores:?}");
+        assert_eq!(state_at(&p, &heap, 0x800), (State::Original, true));
 
         let report = p.patch_all(&heap, &stores, PatchMode::AlreadySuspended);
         assert_eq!(report.patched.len(), 2, "{report:?}");

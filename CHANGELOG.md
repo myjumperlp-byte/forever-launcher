@@ -3,7 +3,7 @@
 Neueste Version oben. Begründung und Belege je Punkt: `BERICHT-Launcher-1.4.0-bis-1.4.8-2026-12-06.md`,
 Umsetzungsstand: `P0-UMSETZUNG-STATUS-2026-12-06.md`.
 
-## 1.4.9 — noch nicht veröffentlicht
+## 1.4.9 — 2026-12-06
 
 P0-Fixes am Key-Patcher (Bericht §11.4):
 
@@ -24,3 +24,5 @@ P0-Fixes am Key-Patcher (Bericht §11.4):
   gesamten Prozessgedächtnisses jede Sekunde.
 - **Diagnose:** `FOREVER_DUMP_STORES=1` schreibt einen Store-Rebuild samt Image-Kopie nach `store-dump.log`
   (Experiment 1; standardmäßig aus).
+- **Der Windows-Download ist der NSIS-Installer**, nicht mehr die nackte `.exe`: installierbar,
+  deinstallierbar, mit Startmenü-Eintrag.

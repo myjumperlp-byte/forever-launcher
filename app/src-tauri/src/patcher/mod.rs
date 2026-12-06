@@ -95,6 +95,9 @@ const PATCH_BUDGET: Duration = Duration::from_millis(2000);
 /// crash 2). The A/B build can flip this to `true`. Wine's memfd mapping on Linux is not a Windows section and is
 /// written as before.
 pub(crate) const WRITE_SHARED_SECTION: bool = false;
+/// The one reason that is policy, not a failure: a section without a file behind it. `unwritable_reason` returns it
+/// and `Region::report_only` compares against it, so the two cannot drift apart.
+const REPORT_ONLY_REASON: &str = "shared_section_report_only";
 
 /// A region of the client process a key store can sit in.
 #[derive(Clone, Debug, PartialEq)]
@@ -125,15 +128,22 @@ impl Region {
         }
     }
 
-    /// Why a store here is not written: the value `PatchReport::unwritable` and the UI show next to the address, so
-    /// a start says *why* it is incomplete instead of only that it is.
+    /// Why a store here is not written: the value `PatchReport::unwritable` or `report_only` and the UI show next to
+    /// the address, so a start says *why* it is incomplete instead of only that it is.
     pub fn unwritable_reason(&self) -> &'static str {
         match (self.perm, self.scratch, self.name.as_str()) {
             ("r--p", _, _) => "read_only",
-            ("rw-s", false, "[mapped]") => "shared_section_report_only",
+            ("rw-s", false, "[mapped]") => REPORT_ONLY_REASON,
             ("rw-s", false, _) => "shared_file",
             _ => "not_writable",
         }
+    }
+
+    /// Whether the policy leaves this store alone on purpose (`shared_section_report_only`): a section without a file
+    /// behind it is the one 1.4.6 wrote before the crash (report 11.4, 14). Reported, not written - and not a failure,
+    /// so it must not hold `Ready` back.
+    pub fn report_only(&self) -> bool {
+        self.unwritable_reason() == REPORT_ONLY_REASON
     }
 
     /// `0x7f…-0x7f… rw-p /games/_forever_/Wow.exe`, for `launcher.log`.
@@ -313,8 +323,11 @@ fn next_step(report: &PatchReport, strict: bool, elapsed: Duration, found: usize
     if !report.patched.is_empty() {
         return Next::Continue;
     }
-    // every store the pass found is one the mapping does not allow to write (nothing was refused and nothing written)
-    let all_unwritable = !report.unwritable.is_empty() && report.unwritable.len() == found;
+    // every store the pass found is one that cannot be written (nothing was refused and nothing written). A store the
+    // policy leaves alone counts here too: a start whose only store is report-only can never be `Ready`, so strict
+    // still gives it up instead of scanning for the rest of the session
+    let unwritten = report.unwritable.len() + report.report_only.len();
+    let all_unwritable = unwritten > 0 && unwritten == found;
     if strict && all_unwritable && elapsed > LOGIN_WINDOW {
         return Next::GiveUp;
     }
@@ -433,12 +446,17 @@ pub struct Unpatched {
 /// server's key now (read back entry by entry); `failed` holds every store that was found but not written, with the
 /// reason (`write_refused`, `verify_failed`, `memory_changed`, `budget_exhausted`); `unwritable` holds every store the
 /// mapping does not allow to write. Reporting the last two lists is what keeps a client that silently kept
-/// Blizzard's key, or kept it in a store we never wrote, from being counted as patched.
+/// Blizzard's key, or kept it in a store we never wrote, from being counted as patched. `report_only` holds the stores
+/// the policy leaves alone: found and named, neither a success nor a failure.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PatchReport {
     pub patched: Vec<u64>,
     pub failed: Vec<(u64, String)>,
     pub unwritable: Vec<Unpatched>,
+    /// A store in a section without a file behind it (`shared_section_report_only`): the launcher would have written it
+    /// if the policy allowed it, so it is kept apart from `unwritable` and does not block `Ready` (report 14: 1.4.9
+    /// never reached `Ready` because every start found one).
+    pub report_only: Vec<Unpatched>,
     /// Stores this pass actually wrote (a store that was already patched is not written again): the watcher logs a
     /// patch event only when this is not zero, so a store it may not write does not write a line every pass.
     pub written: u32,
@@ -451,9 +469,11 @@ pub struct PatchReport {
 }
 
 impl PatchReport {
-    /// The one condition for `Event::Ready`: this pass found stores and every one of them is written and read back.
-    /// `patched` alone is not enough - a store the mapping does not allow to write (`unwritable`), or one that kept
-    /// Blizzard's key (`failed`), must never look like a finished patch.
+    /// The one condition for `Event::Ready`: this pass found stores and every one of them that could be written is
+    /// written and read back. `patched` alone is not enough - a store the mapping does not allow to write
+    /// (`unwritable`), or one that kept Blizzard's key (`failed`), must never look like a finished patch. A store the
+    /// policy leaves alone (`report_only`) is no failure: it is named in the log and the session file, but it does not
+    /// hold `Ready` back.
     pub fn complete(&self) -> bool {
         !self.patched.is_empty() && self.failed.is_empty() && self.unwritable.is_empty()
     }
@@ -631,24 +651,38 @@ impl Patcher {
     /// store in a mapping of a file on disk is left alone: the write would reach the file behind it. A store that
     /// was found but could not be written - refused by the mapping, or not holding the server key after the write - is
     /// reported instead of being counted as patched: the client would otherwise still send Blizzard's key. Stores the
-    /// mapping does not allow to write are reported too (`unwritable`), with the reason.
+    /// mapping does not allow to write are reported too, with the reason: `unwritable` when it is a failure
+    /// (`read_only`, `shared_file`, `not_writable`), `report_only` when the policy leaves it alone
+    /// (`shared_section_report_only`). A store that already carries the key is patched wherever it sits - the scan
+    /// verified it entry by entry - and only a store without the key that cannot be written is reported.
     fn patch_all(&self, mem: &dyn Memory, stores: &[Found], mode: PatchMode) -> PatchReport {
         let started = Instant::now();
         let deadline = started + PATCH_BUDGET;
         let mut report = PatchReport::default();
         for f in stores {
+            // the key is already where it belongs: the scan verified the table entry by entry, so there is nothing to
+            // write - and this has to be decided before the region, or a report-only section holding the key would be
+            // reported as incomplete and hold `Ready` back while nothing is missing
+            if f.state == State::Patched {
+                report.patched.push(f.array);
+                continue;
+            }
             // a store the mapping does not allow to write is reported, not filtered away: it is found, so leaving it
             // out of the report is what let `Ready` stand for a client that kept Blizzard's key there
             if !f.region.writable() {
-                report.unwritable.push(Unpatched {
+                let entry = Unpatched {
                     array: f.array,
                     reason: f.region.unwritable_reason().into(),
                     region: f.region.label(),
-                });
-                continue;
-            }
-            if f.state == State::Patched {
-                report.patched.push(f.array);
+                };
+                // a store that does not carry the key yet is named, not counted as a failure when the policy leaves it
+                // alone: `complete()` decides on `unwritable` alone, so the report-only section cannot hold `Ready`
+                // back (a store that already carries the key was taken above)
+                if f.region.report_only() {
+                    report.report_only.push(entry);
+                } else {
+                    report.unwritable.push(entry);
+                }
                 continue;
             }
             // the budget belongs to this call: the stores left are named, not written after the deadline
@@ -772,10 +806,16 @@ impl Patcher {
     /// only found by that pass). Every pass remembers the regions it looked at.
     fn login_scan(&self, mem: &dyn Memory, seen: &mut Vec<(u64, u64)>, full: bool) -> Vec<Found> {
         let regions = mem.regions();
+        // only the part of a writable region this pass has not looked at yet: a heap that keeps growing is otherwise
+        // read from top to bottom every 250 ms (tens of megabytes each time), and that is CPU the client needs to
+        // build the store it logs in with
         let fresh: Vec<Region> = regions
             .iter()
-            .filter(|r| r.writable() && !seen.iter().any(|(lo, hi)| *lo == r.lo && *hi == r.hi))
-            .cloned()
+            .filter(|r| r.writable())
+            .filter_map(|r| {
+                let from = seen.iter().find(|(lo, _)| *lo == r.lo).map_or(r.lo, |(_, hi)| *hi);
+                (from < r.hi).then(|| Region { lo: from, ..r.clone() })
+            })
             .collect();
         *seen = regions.iter().map(|r| (r.lo, r.hi)).collect();
         let mut found = self.scan_regions(mem, &fresh);
@@ -946,9 +986,10 @@ impl Patcher {
                 said_unwritable.remove(&f.array);
             }
             // a store that was found and not written is reported with address and reason - once per address, not on
-            // every pass - and the session says "partly" instead of a success that is not there
+            // every pass - and the session says "partly" instead of a success that is not there. A store this pass
+            // counted as patched (it already carried the key) is not reported here: it is complete wherever it sits
             let mut incomplete: Option<(u64, String)> = None;
-            for f in found.iter().filter(|f| !f.region.writable()) {
+            for f in found.iter().filter(|f| !f.region.writable() && !report.patched.contains(&f.array)) {
                 if said_unwritable.insert(f.array) {
                     // the lines a start up to 1.4.8 wrote for a read-only page and for a mapping of a file on disk stay,
                     // so an old log and a new one can be compared. A section without a file behind it (the new
@@ -960,7 +1001,10 @@ impl Patcher {
                     }
                     let reason = f.region.unwritable_reason().to_string();
                     emit(Event::Log(tf("key_store_unwritable", &[&f.whereabouts(), &reason])));
-                    incomplete = Some((f.array, reason));
+                    // a store the policy leaves alone is reported, not warned about: it does not hold `Ready` back
+                    if !f.region.report_only() {
+                        incomplete = Some((f.array, reason));
+                    }
                 }
             }
             for (array, why) in &report.failed {
@@ -974,10 +1018,11 @@ impl Patcher {
             }
             match next_step(&report, strict, started.elapsed(), found.len()) {
                 Next::GiveUp => {
-                    // only stores the mapping does not allow to write, and the login window is over: the start is
-                    // given up instead of scanning for the rest of the session. Address and reason come from this
-                    // pass's report, not from the line that may have been written on an earlier pass
-                    if let Some(first) = report.unwritable.first() {
+                    // only stores that cannot be written (a read-only page, a mapping of a file on disk, or a section
+                    // the policy leaves alone), and the login window is over: the start is given up instead of
+                    // scanning for the rest of the session. Address and reason come from this pass's report, not from
+                    // the line that may have been written on an earlier pass
+                    if let Some(first) = report.unwritable.first().or_else(|| report.report_only.first()) {
                         let message = tf(
                             "key_store_abort_unwritable",
                             &[&LOGIN_WINDOW.as_secs(), &format!("{:#x}", first.array), &first.reason],
@@ -1008,12 +1053,14 @@ impl Patcher {
                 emit(Event::Log(tf("key_store_found", &[&ms])));
                 emit(Event::Log(tf("key_store_patched", &[&report.suspended, &report.resumed])));
                 crate::config::log_line(format!(
-                    "patcher: stores_found={} patched={} written={} failed={} unwritable={} attempts={} patch_ms={} budget_ms={} suspend_ms={}",
+                    "patcher: stores_found={} patched={} written={} failed={} unwritable={} report_only={} \
+                     attempts={} patch_ms={} budget_ms={} suspend_ms={}",
                     found.len(),
                     report.patched.len(),
                     report.written,
                     report.failed.len(),
                     report.unwritable.len(),
+                    report.report_only.len(),
                     report.attempts,
                     report.elapsed_ms,
                     PATCH_BUDGET.as_millis(),
@@ -1038,6 +1085,7 @@ impl Patcher {
                     "stores_patched": report.patched.len(),
                     "stores_failed": report.failed.len(),
                     "stores_unwritable": report.unwritable.len(),
+                    "stores_report_only": report.report_only.len(),
                     "shared_policy": if WRITE_SHARED_SECTION { "write" } else { "report_only" },
                 }));
             }
@@ -1456,9 +1504,206 @@ mod tests {
     }
 
     #[test]
-    fn only_a_shared_section_is_reported_not_ready() {
+    fn a_report_only_store_that_already_carries_the_key_is_patched() {
+        // the other half of the report-only question: a section without a file behind it whose table already holds
+        // the server's key. Nothing is left to write, and the scan verified the table entry by entry - so this store
+        // must count as patched and must not keep `Ready` away while the key is in place.
+        let p = patcher("9A");
+        let mut keys = new_keys(0x80);
+        keys[p.group - 1] = [0x9A; 32];
+        let heap = Heap::with_store_in(&keys, 0x100, vec![(0, 0x1000, false, false, "[mapped]")]);
+
+        let stores = p.scan(&heap);
+        assert_eq!(stores.len(), 1, "{stores:?}");
+        assert_eq!(stores[0].state, State::Patched, "the table already carries the key: {stores:?}");
+        assert!(!stores[0].region.writable(), "{stores:?}");
+        assert!(stores[0].region.report_only(), "{stores:?}");
+
+        let report = p.patch_all(&heap, &stores, PatchMode::AlreadySuspended);
+        assert_eq!(report.patched, vec![BASE + 0x100], "the key is in place: {report:?}");
+        assert!(report.report_only.is_empty(), "not incomplete, nothing is missing: {report:?}");
+        assert!(report.unwritable.is_empty(), "{report:?}");
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!(report.written, 0, "nothing was written: {report:?}");
+        assert!(report.complete(), "nothing left to write: {report:?}");
+    }
+
+    /// Counts the bytes a scan reads, so a pass can be held against the part of a region it is supposed to look at.
+    struct Counting {
+        heap: Heap,
+        bytes: Cell<u64>,
+    }
+
+    impl Memory for Counting {
+        fn regions(&self) -> Vec<Region> {
+            self.heap.regions()
+        }
+        fn read(&self, array: u64, len: usize) -> Option<Vec<u8>> {
+            self.bytes.set(self.bytes.get() + len as u64);
+            self.heap.read(array, len)
+        }
+        fn write(&self, array: u64, bytes: &[u8]) -> bool {
+            self.heap.write(array, bytes)
+        }
+        fn alive(&self) -> bool {
+            true
+        }
+        fn pid(&self) -> u32 {
+            self.heap.pid()
+        }
+    }
+
+    #[test]
+    fn a_scan_pass_reads_only_the_part_of_a_region_that_is_new() {
+        // the heap the client builds its store in grows all the time. Reading the whole region every 250 ms kept the
+        // patcher busy while the client needed the CPU - start 14:48:28 found its store only after 50 s, and the
+        // regions were small enough to have been looked at in the first seconds.
+        let p = patcher("AB");
+        let counting = Counting { heap: Heap::with_stores(&new_keys(0x80)), bytes: Cell::new(0) };
+        let mut seen = Vec::new();
+        let first = p.login_scan(&counting, &mut seen, false);
+        assert_eq!(first.len(), 2, "{first:?}");
+        let read_first = counting.bytes.get();
+        assert!(read_first > 0, "{read_first}");
+
+        let second = p.login_scan(&counting, &mut seen, false);
+        assert!(second.is_empty(), "nothing new in unchanged regions: {second:?}");
+        assert_eq!(counting.bytes.get(), read_first, "an unchanged region is not read again");
+
+        // the same region, one page longer: only the new tail is read, and the store in the old part is not looked
+        // at again (the once-a-second full pass covers a store that appears there)
+        let mut data = vec![0u8; 0x2000];
+        write_store(&mut data, 0x100, &new_keys(0x80));
+        let grown = Counting {
+            heap: Heap { data: RefCell::new(data), regions: vec![(0, 0x2000, true, false, "")] },
+            bytes: Cell::new(0),
+        };
+        let third = p.login_scan(&grown, &mut seen, false);
+        assert!(third.is_empty(), "the store sits in the part already read: {third:?}");
+        assert_eq!(grown.bytes.get(), 0x1000, "only the new tail is read");
+    }
+
+    /// A client that lives for exactly one `watch` pass and is gone on the next check, so the watcher returns through
+    /// its `Closed` path instead of looping for the 60 s `LOGIN_WINDOW`.
+    struct OnePass {
+        heap: Heap,
+        checks: Cell<u32>,
+    }
+
+    impl Memory for OnePass {
+        fn regions(&self) -> Vec<Region> {
+            self.heap.regions()
+        }
+        fn read(&self, array: u64, len: usize) -> Option<Vec<u8>> {
+            self.heap.read(array, len)
+        }
+        fn write(&self, array: u64, bytes: &[u8]) -> bool {
+            self.heap.write(array, bytes)
+        }
+        fn alive(&self) -> bool {
+            let n = self.checks.get();
+            self.checks.set(n + 1);
+            n == 0
+        }
+        fn pid(&self) -> u32 {
+            self.heap.pid()
+        }
+    }
+
+    /// When each scan pass began, and how far apart they were (`regions()` is the first thing a pass does).
+    #[derive(Default)]
+    struct PacedStats {
+        calls: Cell<u32>,
+        last: Cell<Option<Instant>>,
+        gaps: RefCell<Vec<Duration>>,
+    }
+
+    struct Paced {
+        heap: Heap,
+        stats: std::rc::Rc<PacedStats>,
+    }
+
+    impl Memory for Paced {
+        fn regions(&self) -> Vec<Region> {
+            if let Some(t) = self.stats.last.get() {
+                self.stats.gaps.borrow_mut().push(t.elapsed());
+            }
+            self.stats.last.set(Some(Instant::now()));
+            self.heap.regions()
+        }
+        fn read(&self, array: u64, len: usize) -> Option<Vec<u8>> {
+            self.heap.read(array, len)
+        }
+        fn write(&self, array: u64, bytes: &[u8]) -> bool {
+            self.heap.write(array, bytes)
+        }
+        fn alive(&self) -> bool {
+            // the loop asks once per pass, before it scans
+            let n = self.stats.calls.get();
+            self.stats.calls.set(n + 1);
+            n < 2
+        }
+        fn pid(&self) -> u32 {
+            self.heap.pid()
+        }
+    }
+
+    #[test]
+    fn a_pass_that_wrote_nothing_waits_before_the_next_scan() {
+        // start 14:48:28: the `[mapped]` store is found after one second and no pass ever writes it, so the loop only
+        // keeps this pace because the pass without a patch waits (`next_step` -> `Next::Continue if
+        // patched.is_empty()`, `sleep(login_pause)`). v1.4.7/v1.4.8 had the same wait in their `writable.is_empty()`
+        // branch; f305e90 moved it behind `next_step`. Without it the loop would scan back to back for the whole
+        // 50 s, because `stores` stays empty and `found` never becomes empty either.
+        let p = patcher("AB");
+        let heap = Heap::with_store_in(&new_keys(0x80), 0x100, vec![(0, 0x1000, false, false, "[mapped]")]);
+        let stats = std::rc::Rc::new(PacedStats::default());
+        p.watch(Box::new(Paced { heap, stats: stats.clone() }), |_| None, false, |_| {});
+
+        let gaps = stats.gaps.borrow();
+        assert!(gaps.len() >= 1, "the watcher must scan twice to show a pause: {gaps:?}");
+        let longest = gaps.iter().max().copied().unwrap_or_default();
+        assert!(longest >= Duration::from_millis(40), "a pass that wrote nothing must wait: {gaps:?}");
+    }
+
+    #[test]
+    fn the_watcher_does_not_report_a_patched_store_as_incomplete() {
+        // the filter fix, end to end through `watch`: a store that already carries the key is `patched`, so the
+        // watcher must neither name it `key_store_unwritable` nor warn about it - before the fix a `rw-s`/`[mapped]`
+        // store with the key got both the `key_store_at` and the `key_store_unwritable` line in the same pass
+        let p = patcher("9A");
+        let mut keys = new_keys(0x80);
+        keys[p.group - 1] = [0x9A; 32];
+
+        // `login_scan` only looks at writable regions and at regions without a file behind them, so a read-only page
+        // never reaches this filter - the reachable case is the `rw-s`/`[mapped]` section, and that is the one here
+        let heap = Heap::with_store_in(&keys, 0x100, vec![(0, 0x1000, false, false, "[mapped]")]);
+        assert_eq!(p.scan(&heap)[0].state, State::Patched);
+
+        let mut ready = false;
+        let mut warnings = Vec::new();
+        let mut logs = Vec::new();
+        let mem = OnePass { heap, checks: Cell::new(0) };
+        p.watch(Box::new(mem), |_| None, false, |e| match e {
+            Event::Ready => ready = true,
+            Event::Warning(m) => warnings.push(m),
+            Event::Log(m) => logs.push(m),
+            _ => {}
+        });
+
+        assert!(ready, "the key is in place, so the session says so: {logs:?}");
+        assert!(warnings.is_empty(), "nothing is missing: {warnings:?}");
+        assert!(
+            !logs.iter().any(|l| l.contains("shared_section_report_only")),
+            "a patched store is not named as unwritable: {logs:?}"
+        );
+    }
+
+    #[test]
+    fn a_shared_section_is_reported_but_is_no_failure() {
         // Windows: the client's table in a pagefile-backed section view (`rw-s`, no file behind it). 1.4.6 wrote it;
-        // since the policy it is only reported, and a start that has nothing else must not report `Ready`.
+        // since the policy it is only reported. Found and named, but not a failure - a start that has nothing else
+        // must still not report `Ready`, because nothing was written.
         let p = patcher("9A");
         let heap = Heap::with_store_in(&new_keys(0x80), 0x100, vec![(0, 0x1000, false, false, "[mapped]")]);
 
@@ -1466,14 +1711,16 @@ mod tests {
         assert_eq!(stores.len(), 1, "{stores:?}");
         assert_eq!(stores[0].region.perm, "rw-s", "{stores:?}");
         assert!(!stores[0].region.writable(), "a section with no file is report-only: {stores:?}");
+        assert!(stores[0].region.report_only(), "{stores:?}");
         assert_eq!(stores[0].region.unwritable_reason(), "shared_section_report_only");
 
         let report = p.patch_all(&heap, &stores, PatchMode::AlreadySuspended);
         assert!(report.patched.is_empty(), "{report:?}");
         assert!(report.failed.is_empty(), "{report:?}");
-        assert_eq!(report.unwritable.len(), 1, "{report:?}");
-        assert_eq!(report.unwritable[0].reason, "shared_section_report_only");
-        assert!(!report.complete(), "a store that was not written is not a complete patch");
+        assert!(report.unwritable.is_empty(), "the policy is not a failure: {report:?}");
+        assert_eq!(report.report_only.len(), 1, "{report:?}");
+        assert_eq!(report.report_only[0].reason, "shared_section_report_only");
+        assert!(!report.complete(), "nothing was written: {report:?}");
         assert_eq!(p.scan(&heap)[0].state, State::Original, "nothing may be written there");
     }
 
@@ -1495,8 +1742,9 @@ mod tests {
     }
 
     #[test]
-    fn a_private_store_next_to_a_shared_one_is_a_warning() {
-        // a private store and a section we may not write: the private one is patched, the session may not say `Ready`
+    fn a_private_store_next_to_a_report_only_section_is_ready() {
+        // a private store and a section the policy leaves alone: the private one is written and read back, the
+        // section is named in the report - every store that could be written is written, so the session says `Ready`
         let p = patcher("9A");
         let mut data = vec![0u8; 0x1000];
         write_store(&mut data, 0x100, &new_keys(0x80));
@@ -1510,9 +1758,10 @@ mod tests {
         assert_eq!(stores.len(), 2, "{stores:?}");
         let report = p.patch_all(&heap, &stores, PatchMode::AlreadySuspended);
         assert_eq!(report.patched, vec![BASE + 0x100], "{report:?}");
-        assert_eq!(report.unwritable.len(), 1, "{report:?}");
+        assert!(report.unwritable.is_empty(), "the policy is not a failure: {report:?}");
+        assert_eq!(report.report_only.len(), 1, "{report:?}");
         assert!(report.failed.is_empty(), "{report:?}");
-        assert!(!report.complete(), "the shared store was not written");
+        assert!(report.complete(), "every writable store is written: {report:?}");
     }
 
     #[test]
@@ -1542,18 +1791,23 @@ mod tests {
     }
 
     /// A report for `next_step`: `patched` written stores, `failed` refused ones and `unwritable` stores the mapping
-    /// does not allow to write (a section without a file behind it).
+    /// does not allow to write (a read-only page or a mapping of a file on disk).
     fn report(patched: usize, failed: usize, unwritable: usize) -> PatchReport {
+        report_with(patched, failed, unwritable, 0)
+    }
+
+    /// Like `report`, plus `report_only` stores the policy leaves alone (a section without a file behind it).
+    fn report_with(patched: usize, failed: usize, unwritable: usize, report_only: usize) -> PatchReport {
+        let unpatched = |i: usize, reason: &str| Unpatched {
+            array: BASE + i as u64 * 0x800,
+            reason: reason.into(),
+            region: "rw-s [mapped]".into(),
+        };
         PatchReport {
             patched: (0..patched).map(|i| BASE + i as u64 * 0x800).collect(),
             failed: (0..failed).map(|i| (BASE + i as u64 * 0x800, "write_refused".to_string())).collect(),
-            unwritable: (0..unwritable)
-                .map(|i| Unpatched {
-                    array: BASE + i as u64 * 0x800,
-                    reason: "shared_section_report_only".into(),
-                    region: "rw-s [mapped]".into(),
-                })
-                .collect(),
+            unwritable: (0..unwritable).map(|i| unpatched(i, "read_only")).collect(),
+            report_only: (0..report_only).map(|i| unpatched(i, "shared_section_report_only")).collect(),
             ..PatchReport::default()
         }
     }
@@ -1566,10 +1820,14 @@ mod tests {
         let complete = report(2, 0, 0);
         assert!(complete.complete(), "{complete:?}");
         assert_eq!(next_step(&complete, true, after, 2), Next::Continue);
-        // one store written, one in a section we may not write: the session may not say `Ready`
-        let mixed = report(1, 0, 1);
-        assert!(!mixed.complete(), "{mixed:?}");
+        // one store written, one the policy leaves alone: every store that could be written is written
+        let mixed = report_with(1, 0, 0, 1);
+        assert!(mixed.complete(), "{mixed:?}");
         assert_eq!(next_step(&mixed, true, after, 2), Next::Continue);
+        // one store written, one that cannot be written (a read-only page): not complete
+        let blocked = report(1, 0, 1);
+        assert!(!blocked.complete(), "{blocked:?}");
+        assert_eq!(next_step(&blocked, true, after, 2), Next::Continue);
         // a store that kept Blizzard's key
         let refused = report(0, 1, 0);
         assert!(!refused.complete(), "{refused:?}");
@@ -1579,15 +1837,18 @@ mod tests {
     #[test]
     fn strict_gives_up_on_only_unwritable_stores_after_the_window() {
         let after = LOGIN_WINDOW + Duration::from_secs(1);
-        let shared = report(0, 0, 1);
-        assert_eq!(next_step(&shared, true, after, 1), Next::GiveUp);
-        // before the window the pass keeps watching instead of aborting the start
-        assert_eq!(next_step(&shared, true, Duration::from_secs(1), 1), Next::Continue);
-        // not strict: watch for the rest of the session, never `Ready`
-        assert_eq!(next_step(&shared, false, after, 1), Next::Continue);
-        // one writable store next to the shared one: the start is not given up
-        let mixed = report(1, 0, 1);
-        assert_ne!(next_step(&mixed, true, after, 2), Next::GiveUp);
+        // a read-only page and a section the policy leaves alone: neither can ever be written
+        for shared in [report(0, 0, 1), report_with(0, 0, 0, 1)] {
+            assert_eq!(next_step(&shared, true, after, 1), Next::GiveUp, "{shared:?}");
+            // before the window the pass keeps watching instead of aborting the start
+            assert_eq!(next_step(&shared, true, Duration::from_secs(1), 1), Next::Continue, "{shared:?}");
+            // not strict: watch for the rest of the session, never `Ready`
+            assert_eq!(next_step(&shared, false, after, 1), Next::Continue, "{shared:?}");
+        }
+        // one writable store next to it: the start is not given up
+        for mixed in [report(1, 0, 1), report_with(1, 0, 0, 1)] {
+            assert_ne!(next_step(&mixed, true, after, 2), Next::GiveUp, "{mixed:?}");
+        }
         // nothing found at all is the other abort (no key store), not this one
         assert_eq!(next_step(&report(0, 0, 0), true, after, 0), Next::Continue);
     }
@@ -1599,6 +1860,7 @@ mod tests {
         assert_eq!((perm, name.as_str(), backed, scratch), ("rw-s", "[mapped]", false, WRITE_SHARED_SECTION));
         let region = Region { lo: BASE, hi: BASE + 0x1000, perm, name, backed, scratch };
         assert!(!region.writable(), "a section with no file behind it is report-only");
+        assert!(region.report_only(), "the policy leaves it alone on purpose");
         assert_eq!(region.unwritable_reason(), "shared_section_report_only");
     }
 
@@ -1609,6 +1871,7 @@ mod tests {
         assert_eq!((perm, name.as_str(), backed, scratch), ("rw-s", path.as_str(), true, false));
         let region = Region { lo: BASE, hi: BASE + 0x1000, perm, name, backed, scratch };
         assert!(!region.writable(), "a write would reach the file behind it");
+        assert!(!region.report_only(), "a file behind it is a failure, not a policy");
         assert_eq!(region.unwritable_reason(), "shared_file");
     }
 

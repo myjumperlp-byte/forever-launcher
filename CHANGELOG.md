@@ -3,6 +3,20 @@
 Neueste Version oben. Die Release-Notes je Version stehen auf der GitHub-Release-Seite. Die ausführliche Analyse
 der Abstürze 1.4.0–1.4.8 enthält Kontodaten und wird nicht mit diesem Repository verteilt.
 
+## 1.4.10 — 2026-12-06
+
+Key-Patcher: die Suche liest nur noch den neuen Teil einer gewachsenen Region.
+
+- **Unveränderte Regionen werden nicht erneut gelesen.** `login_scan` merkt sich je Region die bereits gescannte
+  Obergrenze und liest nur `[gesehen, hi)`. Während der Wartezeit auf den Schlüsselspeicher kostete jede gewachsene
+  Heap-Region vorher bei jedem 50-ms-Pass die ganze Region, dazu kam jede Sekunde ein Vollscan über alle Regionen
+  ohne Datei (im Log: eine 120-MB-`[mapped]`-Section).
+- **Ein Store, der im bereits gelesenen Teil einer gewachsenen Region entsteht**, wird jetzt beim nächsten
+  Sekundentakt gefunden (bis zu 1 s statt bis zu 50 ms); ein Store in einem neuen oder gewachsenen Teil weiterhin
+  beim nächsten Pass.
+- Unverändert: `[mapped]`-Sections ohne Datei dahinter werden nur gemeldet, nicht geschrieben
+  (`shared_policy=report_only`).
+
 ## 1.4.9 — 2026-12-06
 
 P0-Fixes am Key-Patcher (Bericht §11.4):

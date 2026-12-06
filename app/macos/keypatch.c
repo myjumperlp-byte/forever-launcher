@@ -9,7 +9,8 @@
 // ids 1..12, the flags, the zero padding and twelve different keys that are not text.
 //
 // Environment: FOREVER_SERVER_KEY (64 hex chars, default: TrinityCore), FOREVER_REGION_GROUP (default 8),
-// FOREVER_PATCH_LOG (log file, default: stderr).
+// FOREVER_PATCH_LOG (log file, default: stderr), FOREVER_LAUNCHER_VERSION and FOREVER_SESSION_ID (written into every
+// line, so keypatch.log lines belong to the same start as launcher.log and session.log).
 
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -54,12 +55,18 @@ static int group = 8;
 static int structural_mode = 0;
 static FILE *log_file;
 static uint8_t *chunk;
+static const char *launcher_version = "unknown";
+static const char *session_id = "unknown";
 
 static void say(const char *fmt, ...) {
+    // UTC with the date, the shape launcher.log and session.log use: a crash report names a local time, and without
+    // the date two days of keypatch.log cannot be told apart
     time_t t = time(NULL);
-    char ts[16];
-    strftime(ts, sizeof ts, "%H:%M:%S", localtime(&t));
-    fprintf(log_file, "%s [forever] ", ts);
+    struct tm utc;
+    char ts[32];
+    gmtime_r(&t, &utc);
+    strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%SZ", &utc);
+    fprintf(log_file, "%s [forever] v%s pid=%d session=%s ", ts, launcher_version, (int)getpid(), session_id);
     va_list ap;
     va_start(ap, fmt);
     vfprintf(log_file, fmt, ap);
@@ -287,6 +294,10 @@ __attribute__((constructor)) static void start(void) {
     const char *path = getenv("FOREVER_PATCH_LOG");
     log_file = path ? fopen(path, "a") : NULL;
     if (!log_file) log_file = stderr;
+    const char *v = getenv("FOREVER_LAUNCHER_VERSION");
+    if (v && *v) launcher_version = v;
+    const char *s = getenv("FOREVER_SESSION_ID");
+    if (s && *s) session_id = s;
     // Child processes (helpers) must not inherit the injection.
     unsetenv("DYLD_INSERT_LIBRARIES");
 

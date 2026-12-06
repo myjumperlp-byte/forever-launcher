@@ -4,12 +4,13 @@
 //! section view is MEM_MAPPED. Every committed region whose pages can be written is read, not only MEM_PRIVATE pages with
 //! PAGE_READWRITE - a store in the image was invisible to launcher 1.4.3 and earlier.
 //!
-//! A section view is only written when there is no file behind it: a pagefile-backed section (the client's own arena) or
-//! a copy-on-write view keeps the write inside the client. A view of a file on disk is read and reported with the file's
-//! path - 1.4.5 wrote neither, and the log of a Windows client showed its table in such a view while the private copies
-//! it patched were put back to Blizzard's key afterwards.
+//! A section view is only written when the write stays inside the client: a copy-on-write view does. A view of a file on
+//! disk is read and reported with the file's path - 1.4.5 wrote neither, and the log of a Windows client showed its table
+//! in such a view while the private copies it patched were put back to Blizzard's key afterwards. A pagefile-backed
+//! section (the client's own arena, `[mapped]`) was written since 1.4.6; it is behind `WRITE_SHARED_SECTION` now and only
+//! reported by default, because a crash after such a start correlates with it (see the report, crash 2).
 
-use super::{Memory, Region};
+use super::{classify, Memory, Region, SectionKind};
 use std::ffi::c_void;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE};
 use windows::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
@@ -98,14 +99,17 @@ impl Memory for ProcessMemory {
                     // a view of a file on disk would carry the write into that file: read it, report its path, never
                     // write it. A section with no file behind it (pagefile-backed) or a copy-on-write view keeps the
                     // write inside the client, so the store in it is written like a private one.
-                    let (perm, name, backed, scratch) = match info.Type {
-                        MEM_IMAGE => ("rw-p", "[image]".to_string(), false, false),
-                        MEM_MAPPED => match mapped_file(self.handle, base) {
-                            Some(path) if !copy_on_write => ("rw-s", path, true, false),
-                            file => ("rw-s", file.unwrap_or_else(|| "[mapped]".into()), false, true),
-                        },
-                        _ => ("rw-p", String::new(), false, false),
+                    // the policy itself lives in `patcher::classify` (tested on every host); here only what Windows
+                    // says about the region is turned into the kind it describes
+                    let kind = match info.Type {
+                        MEM_IMAGE => SectionKind::Image,
+                        MEM_MAPPED => SectionKind::Section,
+                        _ => SectionKind::Private,
                     };
+                    // the file behind the view is only asked for a section: an image carries its path but is not
+                    // mapped from a data file
+                    let path = if info.Type == MEM_MAPPED { mapped_file(self.handle, base) } else { None };
+                    let (perm, name, backed, scratch) = classify(kind, copy_on_write, path);
                     out.push(Region {
                         lo: base as u64,
                         hi: (base + info.RegionSize) as u64,

@@ -38,6 +38,7 @@ pub use win::{find_client, resume, suspend, terminate, ProcessMemory};
 use crate::i18n::{t, tf};
 use memchr::memmem;
 use std::collections::HashSet;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const KNOWN_KEYS: [&str; 12] = [
@@ -70,8 +71,8 @@ const SCAN_PAUSE_IDLE: Duration = Duration::from_secs(2);
 const IDLE_AFTER: Duration = Duration::from_secs(60);
 /// Pause of the login pass, which only looks at the regions that are new since the last pass: the store the
 /// client builds at the login sits in a region that was not there before (a new heap block, a new mapping). The world
-/// server sends SMSG_ENTER_ENCRYPTED_MODE only Network.EnterEncryptedModeDelay (1.5 s) after the login, so the key
-/// has to be in place well within that window.
+/// server sends SMSG_ENTER_ENCRYPTED_MODE only Network.EnterEncryptedModeDelay (6000 ms, see
+/// `SERVER_ENTER_ENCRYPTED_DELAY_MS`) after the login, so the key has to be in place well within that window.
 const LOGIN_PAUSE: Duration = Duration::from_millis(50);
 /// Every writable region that is not a file on disk is scanned at most this often: a store the client builds later
 /// *inside* a region that was already there is only found by that pass.
@@ -79,6 +80,21 @@ const FULL_SCAN: Duration = Duration::from_secs(1);
 /// How long the login pass waits for a store before strict mode gives the start up instead of a silent unpatched
 /// login (see `Patcher::watch`).
 const LOGIN_WINDOW: Duration = Duration::from_secs(60);
+/// The world server's wait before it sends `SMSG_ENTER_ENCRYPTED_MODE`: `worldserver.conf` says 10000 ms, but the
+/// start log loads `worldserver.conf.d/zzz-local.conf` after it, where it is 6000 ms - that is the value in effect.
+const SERVER_ENTER_ENCRYPTED_DELAY_MS: u64 = 6000;
+/// How often one store is read, written and read back, and the pause between two attempts. Three tries 100 ms apart
+/// keep one store well under half a second, far inside the server's 6000 ms.
+const PATCH_ATTEMPTS: u32 = 3;
+const PATCH_RETRY: Duration = Duration::from_millis(100);
+/// The budget of one `patch_all` call, not of one store: once it is used up the stores left are reported as
+/// `budget_exhausted` instead of holding the suspended client for seconds.
+const PATCH_BUDGET: Duration = Duration::from_millis(2000);
+/// Windows sections with no file behind them are only reported, not written: launcher 1.4.6 wrote them, and a crash
+/// after such a start correlates with it without proving it (see `BERICHT-Launcher-1.4.0-bis-1.4.8-2026-12-06.md`,
+/// crash 2). The A/B build can flip this to `true`. Wine's memfd mapping on Linux is not a Windows section and is
+/// written as before.
+pub(crate) const WRITE_SHARED_SECTION: bool = false;
 
 /// A region of the client process a key store can sit in.
 #[derive(Clone, Debug, PartialEq)]
@@ -109,6 +125,17 @@ impl Region {
         }
     }
 
+    /// Why a store here is not written: the value `PatchReport::unwritable` and the UI show next to the address, so
+    /// a start says *why* it is incomplete instead of only that it is.
+    pub fn unwritable_reason(&self) -> &'static str {
+        match (self.perm, self.scratch, self.name.as_str()) {
+            ("r--p", _, _) => "read_only",
+            ("rw-s", false, "[mapped]") => "shared_section_report_only",
+            ("rw-s", false, _) => "shared_file",
+            _ => "not_writable",
+        }
+    }
+
     /// `0x7f…-0x7f… rw-p /games/_forever_/Wow.exe`, for `launcher.log`.
     pub fn label(&self) -> String {
         if self.name.is_empty() {
@@ -116,6 +143,37 @@ impl Region {
         } else {
             format!("{:#x}-{:#x} {} {}", self.lo, self.hi, self.perm, self.name)
         }
+    }
+}
+
+/// Where the memory of a committed, writable Windows region comes from. Free of the Windows constant names, so the
+/// classification the section policy depends on is compiled and tested on every host.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SectionKind {
+    /// The client's own image (`MEM_IMAGE`): `rw-p`, written.
+    Image,
+    /// A section view (`MEM_MAPPED`): written only when the write stays inside the client.
+    Section,
+    /// Private memory (`MEM_PRIVATE`): `rw-p`, written.
+    Private,
+}
+
+/// `perm`, `name`, `backed` and `scratch` of one committed, writable Windows region, as the rest of the patcher reads
+/// them. `path` is the file behind a section view, `None` for pagefile-backed memory.
+///
+/// A section with no file behind it is report-only (see `WRITE_SHARED_SECTION`); a copy-on-write view keeps its write
+/// inside the client and stays writable. Tested here instead of in `win.rs`, so the policy is covered on every host.
+#[cfg(any(windows, test))]
+fn classify(kind: SectionKind, copy_on_write: bool, path: Option<String>) -> (&'static str, String, bool, bool) {
+    match kind {
+        SectionKind::Image => ("rw-p", "[image]".to_string(), false, false),
+        SectionKind::Section => match path {
+            Some(path) if !copy_on_write => ("rw-s", path, true, false),
+            Some(path) => ("rw-s", path, false, true),
+            None => ("rw-s", "[mapped]".to_string(), false, WRITE_SHARED_SECTION),
+        },
+        SectionKind::Private => ("rw-p", String::new(), false, false),
     }
 }
 
@@ -141,8 +199,8 @@ pub enum Event {
     Log(String),
     /// The key is in place in every store that was found: the player can enter the realm.
     Ready,
-    /// The key is in place, but a store that was found was not written (see the log line): the player sees
-    /// "partly" instead of a success that is not there.
+    /// A store that was found was not written (see the log line): the player sees "partly" instead of a success
+    /// that is not there. `Ready` follows once every store the passes find is written and read back.
     Warning(String),
     /// The start is given up: no key store within the login window in strict mode (see `Patcher::watch`).
     Failed(String),
@@ -172,6 +230,91 @@ fn resume_threads(_: u32) -> usize {
     0
 }
 
+/// Whether `patch` stops the client itself. `lib.rs` starts the game suspended, writes the key table it ships and
+/// resumes it (`AlreadySuspended`); `watch` only stops it around the write and read-back, so the client runs again
+/// between two attempts and between two stores.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PatchMode {
+    AlreadySuspended,
+    SuspendPerWrite,
+}
+
+/// Stops the client for the write and starts it again on every path out of `patch`, an early `return` included: the
+/// game must never be left frozen because a write was refused or ran out of budget.
+struct SuspendGuard {
+    pid: u32,
+    stopped: bool,
+    suspended: usize,
+    resumed: usize,
+}
+
+impl SuspendGuard {
+    fn new(pid: u32, mode: PatchMode) -> Self {
+        let stopped = mode == PatchMode::SuspendPerWrite;
+        let suspended = if stopped { suspend_threads(pid) } else { 0 };
+        Self { pid, stopped, suspended, resumed: 0 }
+    }
+
+    fn resume(&mut self) {
+        if self.stopped {
+            self.resumed = resume_threads(self.pid);
+            self.stopped = false;
+        }
+    }
+}
+
+impl Drop for SuspendGuard {
+    fn drop(&mut self) {
+        self.resume();
+    }
+}
+
+/// What one `Patcher::patch` did: the counters go to `launcher.log` and `session.log`, so a slow or failing patch can
+/// be told from a scan that did not find the store.
+struct PatchOutcome {
+    attempts: u32,
+    suspended: usize,
+    resumed: usize,
+    suspend_ms: u64,
+    result: Result<(), String>,
+}
+
+impl PatchOutcome {
+    fn new() -> Self {
+        // no attempt at all (a store that is already patched) is not an error
+        Self { attempts: 0, suspended: 0, resumed: 0, suspend_ms: 0, result: Err(t("memory_changed").into()) }
+    }
+}
+
+/// What one pass over the found stores does next, from the report alone. `Ready` is not decided here: it is
+/// `PatchReport::complete()` alone, so a store the mapping does not allow to write can never end as a success.
+#[derive(Debug, PartialEq)]
+enum Next {
+    /// Log the pass and watch what is written now (`Ready` if the report is complete).
+    Continue,
+    /// A write was refused: report it and try again on the next pass.
+    Retry,
+    /// `strict`, the login window is over, and every store found is one the mapping does not allow to write.
+    GiveUp,
+}
+
+fn next_step(report: &PatchReport, strict: bool, elapsed: Duration, found: usize) -> Next {
+    // a patched store is not a write: the pass carries on and only `complete()` may call it a success
+    if !report.patched.is_empty() {
+        return Next::Continue;
+    }
+    // every store the pass found is one the mapping does not allow to write (nothing was refused and nothing written)
+    let all_unwritable = !report.unwritable.is_empty() && report.unwritable.len() == found;
+    if strict && all_unwritable && elapsed > LOGIN_WINDOW {
+        return Next::GiveUp;
+    }
+    if report.failed.is_empty() {
+        Next::Continue
+    } else {
+        Next::Retry
+    }
+}
+
 /// One place in the client that holds the key store.
 #[derive(Clone, Debug)]
 struct Found {
@@ -189,10 +332,23 @@ impl Found {
     }
 }
 
+/// A store `patch_now` wrote while the client was still suspended, with the 480 bytes that were there before the
+/// write: the template a table the client rebuilds at the login may have been copied from (`rebuild_dump`).
+#[derive(Clone, Debug)]
+struct Prestart {
+    pid: u32,
+    array: u64,
+    region: Region,
+    before: Vec<u8>,
+}
+
 pub struct Patcher {
     keys: Vec<[u8; 32]>,
     new_key: [u8; 32],
     group: usize,
+    /// The stores `patch_now` patched before the start, for the rebuild dump. Empty unless `FOREVER_DUMP_STORES` is
+    /// set, and emptied on every start, so it never grows across sessions.
+    prestart: Mutex<Vec<Prestart>>,
 }
 
 fn hex32(s: &str) -> Option<[u8; 32]> {
@@ -208,14 +364,90 @@ fn key_shaped(key: &[u8]) -> bool {
     key.iter().any(|b| *b != 0) && !key.iter().all(|b| (0x20..0x7f).contains(b))
 }
 
+/// `FOREVER_DUMP_STORES=1`: a store this session patched reads Blizzard's key again, so what it holds now, its region
+/// and the image copy `patch_now` patched before the start go to `store-dump.log` (Experiment 1 in
+/// `BERICHT-Launcher-1.4.0-bis-1.4.8-2026-12-06.md`). Off by default: it is a diagnostic, not a feature, and costs two
+/// 480-byte reads and a file write per rebuilt store.
+fn dump_stores() -> bool {
+    std::env::var_os("FOREVER_DUMP_STORES").is_some_and(|v| v != "0")
+}
+
+/// How many rebuilds one session dumps: a store the client resets on every pass would otherwise write a file of
+/// megabyte size at the pass rate.
+const DUMP_LIMIT: u32 = 8;
+
+/// `480` bytes as 30 lines of `0000  01 02 …  |................|`, for `store-dump.log`.
+fn hex_block(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 4);
+    for (i, chunk) in bytes.chunks(16).enumerate() {
+        out.push_str(&format!("{:04x}  ", i * 16));
+        for b in chunk {
+            out.push_str(&format!("{:02x} ", *b));
+        }
+        for _ in chunk.len()..16 {
+            out.push_str("   ");
+        }
+        out.push_str(" |");
+        out.extend(chunk.iter().map(|b| if (0x20..0x7f).contains(b) { *b as char } else { '.' }));
+        out.push_str("|\n");
+    }
+    out
+}
+
+fn yes_no(v: bool) -> &'static str {
+    if v {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
+/// `0x…` of the first byte that differs, `-` when both blocks are equal.
+fn first_difference(a: &[u8], b: &[u8]) -> String {
+    match a.iter().zip(b).position(|(x, y)| x != y) {
+        Some(i) => format!("{i:#x}"),
+        None if a.len() == b.len() => "-".to_string(),
+        None => format!("{:#x} (length)", a.len().min(b.len())),
+    }
+}
+
+/// A store that was found and not written, with the reason (`read_only`, `shared_file`,
+/// `shared_section_report_only`, `not_writable`) and its region, so the log and the UI can say why.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unpatched {
+    pub array: u64,
+    pub reason: String,
+    pub region: String,
+}
+
 /// What `patch_all` did with the stores a scan found. `patched` holds every store that is verified to carry the
 /// server's key now (read back entry by entry); `failed` holds every store that was found but not written, with the
-/// reason (`write_refused`, `verify_failed`, `memory_changed`). Reporting the second list is what keeps a client that
-/// silently kept Blizzard's key (`verify_failed`) from being counted as patched.
+/// reason (`write_refused`, `verify_failed`, `memory_changed`, `budget_exhausted`); `unwritable` holds every store the
+/// mapping does not allow to write. Reporting the last two lists is what keeps a client that silently kept
+/// Blizzard's key, or kept it in a store we never wrote, from being counted as patched.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PatchReport {
     pub patched: Vec<u64>,
     pub failed: Vec<(u64, String)>,
+    pub unwritable: Vec<Unpatched>,
+    /// Stores this pass actually wrote (a store that was already patched is not written again): the watcher logs a
+    /// patch event only when this is not zero, so a store it may not write does not write a line every pass.
+    pub written: u32,
+    /// Read/write attempts over all stores, and how long `patch_all` took.
+    pub attempts: u32,
+    pub elapsed_ms: u64,
+    pub suspended: usize,
+    pub resumed: usize,
+    pub suspend_ms: u64,
+}
+
+impl PatchReport {
+    /// The one condition for `Event::Ready`: this pass found stores and every one of them is written and read back.
+    /// `patched` alone is not enough - a store the mapping does not allow to write (`unwritable`), or one that kept
+    /// Blizzard's key (`failed`), must never look like a finished patch.
+    pub fn complete(&self) -> bool {
+        !self.patched.is_empty() && self.failed.is_empty() && self.unwritable.is_empty()
+    }
 }
 
 impl Patcher {
@@ -224,7 +456,12 @@ impl Patcher {
         if !(2..=12).contains(&region_group) || region_group == 9 {
             return Err(t("bad_region_group").into());
         }
-        Ok(Self { keys: KNOWN_KEYS.iter().map(|k| hex32(k).unwrap()).collect(), new_key, group: region_group as usize })
+        Ok(Self {
+            keys: KNOWN_KEYS.iter().map(|k| hex32(k).unwrap()).collect(),
+            new_key,
+            group: region_group as usize,
+            prestart: Mutex::new(Vec::new()),
+        })
     }
 
     /// The state of a 480-byte block, when it is the client's key store.
@@ -332,26 +569,51 @@ impl Patcher {
         found
     }
 
-    fn patch(&self, mem: &dyn Memory, array: u64) -> Result<(), String> {
+    /// Writes the server's key into one store: read, write, read back, at most `PATCH_ATTEMPTS` times and never past
+    /// `deadline`. The client is stopped only for the write (`SuspendPerWrite`); `patch_now` passes `AlreadySuspended`,
+    /// because `lib.rs` stopped the client before its first instruction and starts it again afterwards. Twenty tries at
+    /// 300 ms (up to 6 s under a suspended client) is what this replaces.
+    fn patch(&self, mem: &dyn Memory, array: u64, mode: PatchMode, deadline: Instant) -> PatchOutcome {
         let addr = array + ((self.group - 1) * ENTRY + 4) as u64;
-        for _ in 0..20 {
-            match mem.read(addr, 32) {
-                Some(cur) if cur.len() == 32 => {
-                    if cur == self.new_key {
-                        return Ok(());
-                    }
-                    if !mem.write(addr, &self.new_key) {
-                        return Err(t("write_refused").into());
-                    }
-                    return match mem.read(addr, 32) {
-                        Some(back) if back == self.new_key => Ok(()),
-                        _ => Err(t("verify_failed").into()),
-                    };
+        let mut out = PatchOutcome::new();
+        for attempt in 0..PATCH_ATTEMPTS {
+            if attempt > 0 {
+                if Instant::now() >= deadline {
+                    out.result = Err(t("budget_exhausted").into());
+                    return out;
                 }
-                _ => std::thread::sleep(Duration::from_millis(300)),
+                std::thread::sleep(PATCH_RETRY);
             }
+            out.attempts += 1;
+            let Some(cur) = mem.read(addr, 32).filter(|c| c.len() == 32) else { continue };
+            if cur == self.new_key {
+                out.result = Ok(());
+                return out;
+            }
+            if Instant::now() >= deadline {
+                out.result = Err(t("budget_exhausted").into());
+                return out;
+            }
+            let started = Instant::now();
+            let mut guard = SuspendGuard::new(mem.pid(), mode);
+            let written = mem.write(addr, &self.new_key);
+            let back = if written { mem.read(addr, 32) } else { None };
+            guard.resume();
+            out.suspend_ms += started.elapsed().as_millis() as u64;
+            out.suspended += guard.suspended;
+            out.resumed += guard.resumed;
+            if !written {
+                out.result = Err(t("write_refused").into());
+                return out;
+            }
+            if back.as_deref() == Some(&self.new_key[..]) {
+                out.result = Ok(());
+                return out;
+            }
+            // the client put its own key back between write and read-back: try again, the next attempt is the last
+            out.result = Err(t("verify_failed").into());
         }
-        Err(t("memory_changed").into())
+        out
     }
 
     /// Patches every store that still holds a Blizzard key and reports what happened to each one. The client can
@@ -359,29 +621,141 @@ impl Patcher {
     /// them passed the table check, so writing all of them is safe and beats leaving the client without the key. A
     /// store in a mapping of a file on disk is left alone: the write would reach the file behind it. A store that
     /// was found but could not be written - refused by the mapping, or not holding the server key after the write - is
-    /// reported instead of being counted as patched: the client would otherwise still send Blizzard's key.
-    fn patch_all(&self, mem: &dyn Memory, stores: &[Found]) -> PatchReport {
+    /// reported instead of being counted as patched: the client would otherwise still send Blizzard's key. Stores the
+    /// mapping does not allow to write are reported too (`unwritable`), with the reason.
+    fn patch_all(&self, mem: &dyn Memory, stores: &[Found], mode: PatchMode) -> PatchReport {
+        let started = Instant::now();
+        let deadline = started + PATCH_BUDGET;
         let mut report = PatchReport::default();
-        for f in stores.iter().filter(|f| f.region.writable()) {
+        for f in stores {
+            // a store the mapping does not allow to write is reported, not filtered away: it is found, so leaving it
+            // out of the report is what let `Ready` stand for a client that kept Blizzard's key there
+            if !f.region.writable() {
+                report.unwritable.push(Unpatched {
+                    array: f.array,
+                    reason: f.region.unwritable_reason().into(),
+                    region: f.region.label(),
+                });
+                continue;
+            }
             if f.state == State::Patched {
                 report.patched.push(f.array);
                 continue;
             }
-            match self.patch(mem, f.array) {
-                Ok(()) => report.patched.push(f.array),
+            // the budget belongs to this call: the stores left are named, not written after the deadline
+            if Instant::now() >= deadline {
+                report.failed.push((f.array, t("budget_exhausted").into()));
+                continue;
+            }
+            let out = self.patch(mem, f.array, mode, deadline);
+            report.attempts += out.attempts;
+            report.suspended += out.suspended;
+            report.resumed += out.resumed;
+            report.suspend_ms += out.suspend_ms;
+            match out.result {
+                Ok(()) => {
+                    report.patched.push(f.array);
+                    report.written += 1;
+                }
                 Err(e) => report.failed.push((f.array, e)),
             }
         }
+        report.elapsed_ms = started.elapsed().as_millis() as u64;
         report
     }
 
     /// One pass over every region, without watching: Windows calls this while the client is still suspended, so a
-    /// key table the client's image already carries is replaced before its first instruction. Returns whether a
-    /// store was written.
-    #[cfg(windows)]
+    /// key table the client's image already carries is replaced before its first instruction. No store in the image
+    /// is a normal start (the client builds its table at the login), so an empty report is not an error - `lib.rs`
+    /// warns about `failed` and `unwritable` only.
+    /// `test` as well as `windows`: the pass `lib.rs` runs on a suspended client is compiled (and its call into
+    /// `keep_prestart` checked) on every host, not only in the Windows build.
+    #[cfg(any(windows, test))]
     pub fn patch_now(&self, mem: &dyn Memory) -> PatchReport {
         let stores = self.scan(mem);
-        self.patch_all(mem, &stores)
+        // Experiment 1: keep what is there now, before the write
+        if dump_stores() {
+            self.keep_prestart(mem, &stores);
+        }
+        self.patch_all(mem, &stores, PatchMode::AlreadySuspended)
+    }
+
+    /// Keep what is in the stores `patch_now` is about to write, for `rebuild_dump`: only a store this pass writes (one
+    /// that already carries our key has no "before our write"), and a new start does not keep the previous list.
+    /// `test` as well as `windows`, so the recording is compiled and tested on every host.
+    #[cfg(any(windows, test))]
+    fn keep_prestart(&self, mem: &dyn Memory, stores: &[Found]) {
+        let mut kept = self.prestart.lock().unwrap_or_else(|e| e.into_inner());
+        kept.clear();
+        for f in stores.iter().filter(|f| f.region.writable() && f.state == State::Original) {
+            if let Some(before) = mem.read(f.array, BLOCK) {
+                kept.push(Prestart { pid: mem.pid(), array: f.array, region: f.region.clone(), before });
+            }
+        }
+    }
+
+    /// Experiment 1 (`FOREVER_DUMP_STORES`): the store at `array`, which this session patched, reads Blizzard's key
+    /// again. The text has what it holds now, the region it sits in, the image copy `patch_now` patched before the
+    /// start and the two comparisons the experiment asks for: does the rebuild hold the shipped bytes again, and does
+    /// it match the copy we wrote? `None` when the store cannot be read.
+    fn rebuild_dump(&self, mem: &dyn Memory, array: u64) -> Option<String> {
+        let now = mem.read(array, BLOCK)?;
+        let region = mem
+            .regions()
+            .into_iter()
+            .find(|r| r.lo <= array && array < r.hi)
+            .map_or_else(|| "unknown".to_string(), |r| r.label());
+        let mut out = format!("=== rebuild at {array:#x}\nregion of the store: {region}\nstore now:\n");
+        out.push_str(&hex_block(&now));
+        // the copy `patch_now` wrote before the start, but only from the process it patched: addresses of another
+        // process say nothing about this one
+        let kept: Vec<Prestart> = self.prestart.lock().map(|k| k.clone()).unwrap_or_default();
+        let mut compared = 0u32;
+        for p in kept.iter().filter(|p| p.pid == mem.pid()) {
+            let copy = mem.read(p.array, BLOCK);
+            out.push_str(&format!(
+                "prestart image copy at {:#x} in {} ({}):\n",
+                p.array,
+                p.region.label(),
+                if p.array == array { "the store's own address" } else { "patched before the start" }
+            ));
+            match &copy {
+                Some(bytes) => out.push_str(&hex_block(bytes)),
+                None => out.push_str("  (not readable now)\n"),
+            }
+            out.push_str(&format!(
+                "compare: store now == image copy now: {}\n",
+                yes_no(copy.as_deref() == Some(now.as_slice()))
+            ));
+            out.push_str(&format!(
+                "compare: store now == bytes before our write: {} (first difference at {})\n",
+                yes_no(p.before == now),
+                first_difference(&p.before, &now)
+            ));
+            compared += 1;
+        }
+        if compared == 0 {
+            out.push_str("prestart: no image copy recorded for this process\n");
+        }
+        Some(out)
+    }
+
+    /// Write `rebuild_dump` to `store-dump.log` next to `session.log`, plus one line to `launcher.log`, so a start with
+    /// the switch on can be found without reading the dump.
+    fn dump_rebuild(&self, mem: &dyn Memory, array: u64) {
+        use std::io::Write;
+        match self.rebuild_dump(mem, array) {
+            Some(text) => match crate::config::log_file("store-dump.log", false) {
+                Some(mut file) => {
+                    let _ = writeln!(file, "{text}");
+                    crate::config::log_line(format!("dump: store {array:#x} rebuilt, wrote store-dump.log"));
+                }
+                None => crate::config::log_line(format!(
+                    "dump: store {array:#x} rebuilt, store-dump.log could not be opened"
+                )),
+            },
+            None => crate::config::log_line(format!("dump: store {array:#x} rebuilt, but it cannot be read")),
+        }
     }
 
     /// One pass of the login window: the regions that are new since the last pass, and with `full` every writable
@@ -418,13 +792,23 @@ impl Patcher {
         let started = Instant::now();
         let mut said_waiting = false;
         let mut said_missing = false;
-        let mut said_unwritable = false;
+        let mut said_unwritable: HashSet<u64> = HashSet::new();
+        // Experiment 1 (`FOREVER_DUMP_STORES`): read the switch once, not at every pass, and keep a session from
+        // writing the same dump at the pass rate
+        let dumps = dump_stores();
+        let mut dumps_done = 0u32;
         // the regions the login pass already looked at, and when they were scanned the last time
         let mut seen: Vec<(u64, u64)> = Vec::new();
         let mut last_full = Instant::now() - FULL_SCAN;
         let mut restores = 0u32;
         // the first patch of this session, for the summary line the UI shows when the game closes
         let mut patched_ms: Option<u64> = None;
+        // the wait the key has to be in place for, and the budget the patch may use: one line per start, so a slow
+        // patch can be told from a slow start
+        crate::config::log_line(format!(
+            "timing: server_enter_encrypted_delay_ms={SERVER_ENTER_ENCRYPTED_DELAY_MS} source=zzz-local.conf patch_budget_ms={}",
+            PATCH_BUDGET.as_millis()
+        ));
         loop {
             if !mem.alive() {
                 if let Some(other) = switch(mem.as_ref()) {
@@ -447,6 +831,10 @@ impl Patcher {
                 emit(Event::Closed);
                 return;
             }
+            // the stores patched last are watched one by one: a store the client sets back is repaired in the same
+            // pass, without reading the whole process again - a full scan every 50 ms for a whole session would cost
+            // far more than the 32 bytes per store this reads. A store the mapping does not allow to write was
+            // reported by the pass that found it, and `Ready` is only claimed for a complete report.
             if !stores.is_empty() {
                 // every store is watched, not the first one: a client that rebuilt only one of two arrays must not
                 // keep the other one with Blizzard's key
@@ -454,24 +842,35 @@ impl Patcher {
                 for array in stores.drain(..) {
                     match self.state(mem.as_ref(), array) {
                         // the client rebuilt or cleared the entry: patch it again as soon as it is back, not seconds
-                        // later - the world server waits only Network.EnterEncryptedModeDelay (1.5 s) after the login
+                        // later - the world server waits only Network.EnterEncryptedModeDelay (6000 ms) after the login
                         State::Patched => {
                             said_failed.remove(&array);
                             alive.push(array);
                         }
-                        State::Original => match self.patch(mem.as_ref(), array) {
-                            Ok(()) => {
-                                said_failed.remove(&array);
-                                emit(Event::Log(t("key_restored").into()));
-                                restores += 1;
-                                alive.push(array);
+                        State::Original => {
+                            // the store we patched holds Blizzard's key again: dump what it holds and what the image
+                            // copy holds before the re-patch overwrites the evidence (Experiment 1, report 11.5)
+                            if dumps && dumps_done < DUMP_LIMIT {
+                                dumps_done += 1;
+                                self.dump_rebuild(mem.as_ref(), array);
                             }
-                            Err(e) => {
-                                if said_failed.insert(array) {
-                                    emit(Event::Log(tf("key_write_error", &[&e])));
+                            match self
+                                .patch(mem.as_ref(), array, PatchMode::SuspendPerWrite, Instant::now() + PATCH_BUDGET)
+                                .result
+                            {
+                                Ok(()) => {
+                                    said_failed.remove(&array);
+                                    emit(Event::Log(t("key_restored").into()));
+                                    restores += 1;
+                                    alive.push(array);
+                                }
+                                Err(e) => {
+                                    if said_failed.insert(array) {
+                                        emit(Event::Log(tf("key_write_error", &[&e])));
+                                    }
                                 }
                             }
-                        },
+                        }
                         // gone: a rebuilt client frees its old store, the next scan finds the new one
                         State::Invalid => {
                             said_failed.remove(&array);
@@ -494,7 +893,7 @@ impl Patcher {
                     mem = other;
                 }
             }
-            // the client builds its key store at the login, and the world server waits 1.5 s after the login
+            // the client builds its key store at the login, and the world server waits 6000 ms after the login
             // (Network.EnterEncryptedModeDelay) for the key: the regions that are new since the last pass are looked
             // at every 50 ms, and every writable region that is not a file on disk once a second (a store built later
             // inside a region that was already there is only found by that pass)
@@ -503,6 +902,13 @@ impl Patcher {
                 last_full = Instant::now();
             }
             let found = self.login_scan(mem.as_ref(), &mut seen, full);
+            // a full pass looks at every region that may hold a store, so a store it does not find is gone: its
+            // notice is dropped and comes again when the store does
+            if full {
+                let current: HashSet<u64> = found.iter().map(|f| f.array).collect();
+                said_failed.retain(|a| current.contains(a));
+                said_unwritable.retain(|a| current.contains(a));
+            }
             if found.is_empty() {
                 if !said_waiting {
                     emit(Event::Log(t("waiting_realm").into()));
@@ -523,62 +929,113 @@ impl Patcher {
                 std::thread::sleep(if started.elapsed() > IDLE_AFTER { SCAN_PAUSE_IDLE } else { LOGIN_PAUSE });
                 continue;
             }
-            let (writable, unwritable): (Vec<Found>, Vec<Found>) = found.into_iter().partition(|f| f.region.writable());
-            if !unwritable.is_empty() && !said_unwritable {
-                for f in &unwritable {
-                    let key = if f.region.perm == "r--p" { "key_store_readonly" } else { "key_store_shared" };
-                    emit(Event::Log(tf(key, &[&f.whereabouts()])));
-                }
-                said_unwritable = true;
-            }
-            if writable.is_empty() {
-                std::thread::sleep(LOGIN_PAUSE);
-                continue;
-            }
-            // the client is stopped while its store is written and read back, so it cannot read Blizzard's key in
-            // between, and the server's key is in place before its first login
-            let pid = mem.pid();
-            let suspended = suspend_threads(pid);
-            let report = self.patch_all(mem.as_ref(), &writable);
-            let resumed = resume_threads(pid);
-            for f in writable.iter().filter(|f| report.patched.contains(&f.array)) {
+            // the client is stopped only for the write and started again right after it (see `SuspendGuard`), so a
+            // failing or slow store cannot hold it frozen for the length of the budget
+            let report = self.patch_all(mem.as_ref(), &found, PatchMode::SuspendPerWrite);
+            for f in found.iter().filter(|f| report.patched.contains(&f.array)) {
                 emit(Event::Log(tf("key_store_at", &[&f.whereabouts()])));
+                said_unwritable.remove(&f.array);
             }
-            if report.patched.is_empty() {
-                // a store that was found but not written is reported, not counted as patched - once per store, not
-                // once per scan
-                for (array, why) in &report.failed {
-                    if said_failed.insert(*array) {
-                        emit(Event::Log(tf("key_write_failed_at", &[&format!("{array:#x}"), why])));
+            // a store that was found and not written is reported with address and reason - once per address, not on
+            // every pass - and the session says "partly" instead of a success that is not there
+            let mut incomplete: Option<(u64, String)> = None;
+            for f in found.iter().filter(|f| !f.region.writable()) {
+                if said_unwritable.insert(f.array) {
+                    // the lines a start up to 1.4.8 wrote for a read-only page and for a mapping of a file on disk stay,
+                    // so an old log and a new one can be compared. A section without a file behind it (the new
+                    // report-only case) has no such line and is named by its reason below
+                    match f.region.perm {
+                        "r--p" => emit(Event::Log(tf("key_store_readonly", &[&f.whereabouts()]))),
+                        "rw-s" if f.region.backed => emit(Event::Log(tf("key_store_shared", &[&f.whereabouts()]))),
+                        _ => {}
+                    }
+                    let reason = f.region.unwritable_reason().to_string();
+                    emit(Event::Log(tf("key_store_unwritable", &[&f.whereabouts(), &reason])));
+                    incomplete = Some((f.array, reason));
+                }
+            }
+            for (array, why) in &report.failed {
+                if said_failed.insert(*array) {
+                    emit(Event::Log(tf("key_write_failed_at", &[&format!("{array:#x}"), why])));
+                }
+                incomplete.get_or_insert((*array, why.clone()));
+            }
+            if let Some((array, why)) = &incomplete {
+                emit(Event::Warning(tf("key_patch_incomplete", &[&format!("{array:#x}"), why])));
+            }
+            match next_step(&report, strict, started.elapsed(), found.len()) {
+                Next::GiveUp => {
+                    // only stores the mapping does not allow to write, and the login window is over: the start is
+                    // given up instead of scanning for the rest of the session. Address and reason come from this
+                    // pass's report, not from the line that may have been written on an earlier pass
+                    if let Some(first) = report.unwritable.first() {
+                        let message = tf(
+                            "key_store_abort_unwritable",
+                            &[&LOGIN_WINDOW.as_secs(), &format!("{:#x}", first.array), &first.reason],
+                        );
+                        crate::config::log_line(format!("patcher: {message}"));
+                        emit(Event::Failed(message));
+                        return;
                     }
                 }
-                let why = report.failed.first().map(|(_, e)| e.clone()).unwrap_or_default();
-                emit(Event::Log(tf("key_write_retry", &[&why])));
-                std::thread::sleep(LOGIN_PAUSE);
-                continue;
+                Next::Retry => {
+                    let why = report.failed[0].1.clone();
+                    emit(Event::Log(tf("key_write_retry", &[&why])));
+                    std::thread::sleep(LOGIN_PAUSE);
+                    continue;
+                }
+                Next::Continue if report.patched.is_empty() => {
+                    // nothing was refused, only stores we may not write: nothing to retry
+                    std::thread::sleep(if started.elapsed() > IDLE_AFTER { SCAN_PAUSE_IDLE } else { LOGIN_PAUSE });
+                    continue;
+                }
+                Next::Continue => {}
             }
-            let ms = started.elapsed().as_millis() as u64;
-            patched_ms.get_or_insert(ms);
-            emit(Event::Log(tf("key_store_found", &[&ms])));
-            emit(Event::Log(tf("key_store_patched", &[&suspended, &resumed])));
-            crate::config::session_log(&serde_json::json!({
-                "event": "patched",
-                "ms": ms,
-                "stores": report.patched.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>(),
-                "regions": writable
-                    .iter()
-                    .filter(|f| report.patched.contains(&f.array))
-                    .map(|f| f.region.perm)
-                    .collect::<Vec<_>>(),
-                "group": self.group,
-            }));
-            // ready only when every store that was found is written and verified: a store the client kept with
-            // Blizzard's key must not be reported as patched
-            if report.failed.is_empty() {
+            // only a pass that wrote something is a patch event: a store the client keeps patched (or one we may not
+            // write) would otherwise write the same line - and a session.log entry - once a second
+            if report.written > 0 {
+                let ms = started.elapsed().as_millis() as u64;
+                patched_ms.get_or_insert(ms);
+                emit(Event::Log(tf("key_store_found", &[&ms])));
+                emit(Event::Log(tf("key_store_patched", &[&report.suspended, &report.resumed])));
+                crate::config::log_line(format!(
+                    "patcher: stores_found={} patched={} written={} failed={} unwritable={} attempts={} patch_ms={} budget_ms={} suspend_ms={}",
+                    found.len(),
+                    report.patched.len(),
+                    report.written,
+                    report.failed.len(),
+                    report.unwritable.len(),
+                    report.attempts,
+                    report.elapsed_ms,
+                    PATCH_BUDGET.as_millis(),
+                    report.suspend_ms
+                ));
+                crate::config::session_log(&serde_json::json!({
+                    "event": "patched",
+                    "ms": ms,
+                    "stores": report.patched.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>(),
+                    "regions": found
+                        .iter()
+                        .filter(|f| report.patched.contains(&f.array))
+                        .map(|f| f.region.perm)
+                        .collect::<Vec<_>>(),
+                    "group": self.group,
+                    "attempts": report.attempts,
+                    "written": report.written,
+                    "patch_ms": report.elapsed_ms,
+                    "budget_ms": PATCH_BUDGET.as_millis() as u64,
+                    "suspend_ms": report.suspend_ms,
+                    "stores_found": found.len(),
+                    "stores_patched": report.patched.len(),
+                    "stores_failed": report.failed.len(),
+                    "stores_unwritable": report.unwritable.len(),
+                    "shared_policy": if WRITE_SHARED_SECTION { "write" } else { "report_only" },
+                }));
+            }
+            // ready only when every store that was found is written and verified: a store we may not write, or one
+            // the client kept with Blizzard's key, must not be reported as patched
+            if report.complete() {
                 emit(Event::Ready);
-            } else {
-                let (array, why) = &report.failed[0];
-                emit(Event::Warning(tf("key_patch_incomplete", &[&format!("{array:#x}"), why])));
             }
             stores = report.patched;
         }
@@ -588,7 +1045,7 @@ impl Patcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     const BASE: u64 = 0x10_0000;
 
@@ -645,8 +1102,9 @@ mod tests {
             self.regions
                 .iter()
                 .map(|(lo, hi, private, read_only, name)| {
-                    // the memfd Wine maps for the client, or a Windows section with no file: not on disk
-                    let scratch = name.contains("memfd") || *name == "[mapped]";
+                    // Wine's memfd for the client (no file on disk, always written), or a Windows section with no
+                    // file behind it (written only while `WRITE_SHARED_SECTION` is on)
+                    let scratch = name.contains("memfd") || name.contains("/dev/shm/") || (*name == "[mapped]" && WRITE_SHARED_SECTION);
                     Region {
                         lo: BASE + *lo as u64,
                         hi: BASE + *hi as u64,
@@ -714,7 +1172,7 @@ mod tests {
         assert_eq!(stores.len(), 2, "{stores:?}");
         assert!(stores.iter().all(|f| !f.by_structure), "{stores:?}");
 
-        let report = p.patch_all(&heap, &stores);
+        let report = p.patch_all(&heap, &stores, PatchMode::AlreadySuspended);
         assert_eq!(report.patched, vec![BASE + 0x100, BASE + 0x800], "{report:?}");
         assert!(report.failed.is_empty(), "{report:?}");
 
@@ -734,7 +1192,7 @@ mod tests {
         assert!(stores.iter().all(|f| f.by_structure), "{stores:?}");
         assert!(stores.iter().all(|f| f.state == State::Original), "{stores:?}");
 
-        let report = p.patch_all(&heap, &stores);
+        let report = p.patch_all(&heap, &stores, PatchMode::AlreadySuspended);
         assert_eq!(report.patched.len(), 2, "{report:?}");
         assert!(report.failed.is_empty(), "{report:?}");
         let after = p.scan(&heap);
@@ -754,7 +1212,7 @@ mod tests {
         assert_eq!(stores.len(), 1, "{stores:?}");
         assert_eq!(stores[0].state, State::Original, "{stores:?}");
 
-        let report = p.patch_all(&heap, &stores);
+        let report = p.patch_all(&heap, &stores, PatchMode::AlreadySuspended);
         assert_eq!(report.patched.len(), 1, "{report:?}");
         assert!(report.failed.is_empty(), "{report:?}");
         assert_eq!(p.scan(&heap)[0].state, State::Patched);
@@ -776,7 +1234,7 @@ mod tests {
         assert!(!stores[0].by_structure && stores[0].array == BASE + 0x100, "{stores:?}");
         assert!(stores[1].by_structure && stores[1].array == BASE + 0x800, "{stores:?}");
 
-        let report = p.patch_all(&heap, &stores);
+        let report = p.patch_all(&heap, &stores, PatchMode::AlreadySuspended);
         assert_eq!(report.patched.len(), 2, "{report:?}");
         let after = p.scan(&heap);
         assert!(after.iter().all(|f| f.state == State::Patched), "{after:?}");
@@ -807,7 +1265,7 @@ mod tests {
         assert_eq!(stores[0].region.name, "/games/_forever_/Wow.exe", "{stores:?}");
         assert!(stores[0].whereabouts().contains("rw-p /games/_forever_/Wow.exe"), "{}", stores[0].whereabouts());
 
-        let report = p.patch_all(&heap, &stores);
+        let report = p.patch_all(&heap, &stores, PatchMode::AlreadySuspended);
         assert_eq!(report.patched.len(), 1, "{report:?}");
         assert!(report.failed.is_empty(), "{report:?}");
         assert_eq!(p.scan(&heap)[0].state, State::Patched);
@@ -828,10 +1286,126 @@ mod tests {
         assert_eq!(stores.len(), 1, "the fast pass has to read Wine's own memory: {stores:?}");
         assert!(stores[0].region.writable(), "Wine's memfd may be written: {stores:?}");
 
-        let report = p.patch_all(&heap, &stores);
+        let report = p.patch_all(&heap, &stores, PatchMode::AlreadySuspended);
         assert_eq!(report.patched.len(), 1, "{report:?}");
         assert!(report.failed.is_empty(), "{report:?}");
         assert_eq!(p.scan_hot(&heap)[0].state, State::Patched);
+    }
+
+    #[test]
+    fn the_memfd_store_is_written_next_to_a_read_only_copy() {
+        // Proton/umu: Wine keeps the live table in its memfd (written); an older copy sits in a read-only page of the
+        // image (reported). The key has to land in the memfd, and the session must not claim `Ready` while a copy it
+        // cannot write is still there.
+        let p = patcher("CD");
+        let mut data = vec![0u8; 0x1000];
+        write_store(&mut data, 0x100, &new_keys(0x80));
+        write_store(&mut data, 0x980, &new_keys(0x10));
+        let heap = Heap {
+            data: RefCell::new(data),
+            regions: vec![
+                (0, 0x900, true, true, "/games/_forever_/Wow.exe"),
+                (0x900, 0x1000, false, false, "/memfd:wine_anonymous (deleted)"),
+            ],
+        };
+
+        let stores = p.scan(&heap);
+        assert_eq!(stores.len(), 2, "{stores:?}");
+        assert!(stores[1].region.writable(), "Wine's memfd may be written: {stores:?}");
+
+        let report = p.patch_all(&heap, &stores, PatchMode::AlreadySuspended);
+        assert_eq!(report.patched, vec![BASE + 0x980], "the memfd store is written: {report:?}");
+        assert_eq!(report.written, 1, "{report:?}");
+        assert_eq!(report.unwritable.len(), 1, "{report:?}");
+        assert_eq!(report.unwritable[0].reason, "read_only");
+        assert!(!report.complete(), "the read-only copy was not written");
+
+        let after = p.scan(&heap);
+        assert_eq!(after[0].state, State::Original, "the read-only page stays untouched");
+        assert_eq!(after[1].state, State::Patched, "the memfd carries the server key");
+    }
+
+    #[test]
+    fn a_rebuild_dump_shows_the_store_its_region_the_image_copy_and_both_comparisons() {
+        // Experiment 1: the client rebuilt a store we patched. The dump has to show the bytes it holds now, the region
+        // it sits in, the copy `patch_now` wrote before the start and whether the rebuild holds the shipped bytes
+        // again - that last answer is what tells "came from the image template" from "came from somewhere else".
+        let p = patcher("CD");
+        let shipped = new_keys(0x80);
+        let mut data = vec![0u8; 0x1000];
+        write_store(&mut data, 0x100, &shipped);
+        // the store `patch_now` found in the image, already carrying the server key after the pre-start write
+        write_store(&mut data, 0x800, &new_keys(0x10));
+        let heap = Heap { data: RefCell::new(data), regions: vec![(0, 0x1000, true, false, "/games/_forever_/Wow.exe")] };
+        let before = heap.read(BASE + 0x100, BLOCK).expect("the store is readable");
+        p.prestart.lock().unwrap().push(Prestart {
+            pid: heap.pid(),
+            array: BASE + 0x800,
+            region: heap.regions()[0].clone(),
+            before: before.clone(),
+        });
+
+        let dump = p.rebuild_dump(&heap, BASE + 0x100).expect("the store is readable");
+        assert!(dump.contains("=== rebuild at 0x100100"), "{dump}");
+        assert!(dump.contains("region of the store: 0x100000-0x101000 rw-p /games/_forever_/Wow.exe"), "{dump}");
+        assert!(dump.contains("prestart image copy at 0x100800 in 0x100000-0x101000 rw-p"), "{dump}");
+        // the rebuild holds exactly the bytes that were there before the pre-start write: the shipped table
+        assert!(dump.contains("compare: store now == bytes before our write: yes (first difference at -)"), "{dump}");
+        // and not the copy we wrote, so the client did not copy from that address
+        assert!(dump.contains("compare: store now == image copy now: no"), "{dump}");
+        // a full store is 480 bytes: 30 hex lines, the last one starting at 0x1d0
+        assert!(dump.contains("01d0  "), "the whole store is printed: {dump}");
+        assert!(!dump.contains("01e0  "), "and not more: {dump}");
+    }
+
+    #[test]
+    fn the_pass_before_the_start_writes_the_image_store() {
+        // `patch_now` is what lib.rs runs while the client is suspended: one scan, one write, no waiting. Compiled on
+        // every host, so a change here cannot break only the Windows build.
+        let p = patcher("AB");
+        let heap = Heap::with_stores(&new_keys(0x80));
+        let report = p.patch_now(&heap);
+        assert_eq!(report.patched.len(), 2, "{report:?}");
+        assert_eq!(report.written, 2, "{report:?}");
+        assert!(report.complete(), "{report:?}");
+    }
+
+    #[test]
+    fn the_prestart_copies_are_kept_for_the_rebuild_dump() {
+        // what the pre-start pass keeps is exactly the store it will write: a store that already carries the server key
+        // is not written, so it has no "before our write" to compare a later rebuild with
+        // `new_keys(0x10)` carries 0x17 in the group's own entry, so this patcher sees it as already written
+        let p = patcher("17");
+        let mut data = vec![0u8; 0x1000];
+        write_store(&mut data, 0x100, &new_keys(0x80));
+        write_store(&mut data, 0x800, &new_keys(0x10));
+        let heap = Heap { data: RefCell::new(data), regions: vec![(0, 0x1000, true, false, "[image]")] };
+        let stores = p.scan(&heap);
+        assert_eq!(stores.len(), 2, "{stores:?}");
+        assert_eq!(stores[1].state, State::Patched, "the second store already carries our key: {stores:?}");
+
+        p.keep_prestart(&heap, &stores);
+        let kept = p.prestart.lock().unwrap().clone();
+        assert_eq!(kept.len(), 1, "only the store the pass writes is kept: {kept:?}");
+        assert_eq!(kept[0].array, BASE + 0x100);
+        assert_eq!(kept[0].pid, heap.pid());
+        assert_eq!(kept[0].before, heap.read(BASE + 0x100, BLOCK).unwrap(), "the bytes before the write");
+        assert_eq!(kept[0].region.lo, BASE);
+
+        // a new start must not compare with the previous one's image
+        p.keep_prestart(&heap, &[]);
+        assert!(p.prestart.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_rebuild_dump_without_a_prestart_copy_says_so() {
+        // Linux has no `patch_now`, and Windows has no pre-start store when the client builds its table only at the
+        // login: the dump still names the store, and says why there is nothing to compare
+        let p = patcher("CD");
+        let heap = Heap::with_store_in(&new_keys(0x80), 0x100, vec![(0, 0x1000, true, false, "[heap]")]);
+        let dump = p.rebuild_dump(&heap, BASE + 0x100).expect("the store is readable");
+        assert!(dump.contains("prestart: no image copy recorded for this process"), "{dump}");
+        assert!(!dump.contains("compare:"), "nothing to compare: {dump}");
     }
 
     #[test]
@@ -853,29 +1427,199 @@ mod tests {
         assert!(!stores[0].region.writable(), "{stores:?}");
         assert!(stores[0].whereabouts().contains("rw-s "), "{}", stores[0].whereabouts());
 
-        let report = p.patch_all(&heap, &stores);
+        let report = p.patch_all(&heap, &stores, PatchMode::AlreadySuspended);
         assert!(report.patched.is_empty(), "nothing to write: {report:?}");
         assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!(report.unwritable.len(), 1, "{report:?}");
+        assert_eq!(report.unwritable[0].reason, "shared_file");
+        assert!(!report.complete(), "{report:?}");
         let after = p.scan(&heap);
         assert_eq!(after[0].state, State::Original, "the file-backed mapping must stay untouched");
     }
 
     #[test]
-    fn a_section_without_a_file_behind_it_is_written() {
-        // Windows: the client's table in a pagefile-backed section view (`rw-s`, no file behind it). Launcher 1.4.5
-        // reported it and patched only the private copies, which the client then put back to Blizzard's key.
+    fn only_a_shared_section_is_reported_not_ready() {
+        // Windows: the client's table in a pagefile-backed section view (`rw-s`, no file behind it). 1.4.6 wrote it;
+        // since the policy it is only reported, and a start that has nothing else must not report `Ready`.
         let p = patcher("9A");
         let heap = Heap::with_store_in(&new_keys(0x80), 0x100, vec![(0, 0x1000, false, false, "[mapped]")]);
 
         let stores = p.scan(&heap);
         assert_eq!(stores.len(), 1, "{stores:?}");
         assert_eq!(stores[0].region.perm, "rw-s", "{stores:?}");
-        assert!(stores[0].region.writable(), "a section with no file may be written: {stores:?}");
+        assert!(!stores[0].region.writable(), "a section with no file is report-only: {stores:?}");
+        assert_eq!(stores[0].region.unwritable_reason(), "shared_section_report_only");
 
-        let report = p.patch_all(&heap, &stores);
-        assert_eq!(report.patched.len(), 1, "{report:?}");
+        let report = p.patch_all(&heap, &stores, PatchMode::AlreadySuspended);
+        assert!(report.patched.is_empty(), "{report:?}");
         assert!(report.failed.is_empty(), "{report:?}");
-        assert_eq!(p.scan(&heap)[0].state, State::Patched);
+        assert_eq!(report.unwritable.len(), 1, "{report:?}");
+        assert_eq!(report.unwritable[0].reason, "shared_section_report_only");
+        assert!(!report.complete(), "a store that was not written is not a complete patch");
+        assert_eq!(p.scan(&heap)[0].state, State::Original, "nothing may be written there");
+    }
+
+    #[test]
+    fn only_a_read_only_store_is_reported_not_ready() {
+        let p = patcher("9A");
+        let mut data = vec![0u8; 0x1000];
+        write_store(&mut data, 0x100, &new_keys(0x80));
+        let heap = Heap {
+            data: RefCell::new(data),
+            regions: vec![(0, 0x1000, true, true, "/games/_forever_/Wow.exe")],
+        };
+
+        let report = p.patch_all(&heap, &p.scan(&heap), PatchMode::AlreadySuspended);
+        assert!(report.patched.is_empty(), "{report:?}");
+        assert_eq!(report.unwritable.len(), 1, "{report:?}");
+        assert_eq!(report.unwritable[0].reason, "read_only");
+        assert!(!report.complete());
+    }
+
+    #[test]
+    fn a_private_store_next_to_a_shared_one_is_a_warning() {
+        // a private store and a section we may not write: the private one is patched, the session may not say `Ready`
+        let p = patcher("9A");
+        let mut data = vec![0u8; 0x1000];
+        write_store(&mut data, 0x100, &new_keys(0x80));
+        write_store(&mut data, 0x980, &new_keys(0x10));
+        let heap = Heap {
+            data: RefCell::new(data),
+            regions: vec![(0, 0x800, true, false, ""), (0x800, 0x1000, false, false, "[mapped]")],
+        };
+
+        let stores = p.scan(&heap);
+        assert_eq!(stores.len(), 2, "{stores:?}");
+        let report = p.patch_all(&heap, &stores, PatchMode::AlreadySuspended);
+        assert_eq!(report.patched, vec![BASE + 0x100], "{report:?}");
+        assert_eq!(report.unwritable.len(), 1, "{report:?}");
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert!(!report.complete(), "the shared store was not written");
+    }
+
+    #[test]
+    fn all_private_stores_are_a_complete_patch() {
+        let p = patcher("AB");
+        let heap = Heap::with_stores(&new_keys(0x80));
+        let report = p.patch_all(&heap, &p.scan(&heap), PatchMode::AlreadySuspended);
+        assert_eq!(report.patched.len(), 2, "{report:?}");
+        assert!(report.failed.is_empty() && report.unwritable.is_empty(), "{report:?}");
+        assert!(report.complete(), "{report:?}");
+        assert_eq!(report.attempts, 2, "one read/write per store: {report:?}");
+        assert_eq!(report.written, 2, "{report:?}");
+    }
+
+    #[test]
+    fn a_second_pass_over_a_patched_store_writes_nothing() {
+        // the watcher keeps scanning while a store it may not write is known: a store that is already patched must not
+        // count as a write, or every pass would log a patch event (and a session.log line) again
+        let p = patcher("AB");
+        let heap = Heap::with_stores(&new_keys(0x80));
+        let first = p.patch_all(&heap, &p.scan(&heap), PatchMode::AlreadySuspended);
+        assert_eq!(first.written, 2, "{first:?}");
+        let second = p.patch_all(&heap, &p.scan(&heap), PatchMode::AlreadySuspended);
+        assert_eq!(second.patched.len(), 2, "{second:?}");
+        assert_eq!(second.written, 0, "an already patched store is not written again: {second:?}");
+        assert_eq!(second.attempts, 0, "and not read for a write either: {second:?}");
+    }
+
+    /// A report for `next_step`: `patched` written stores, `failed` refused ones and `unwritable` stores the mapping
+    /// does not allow to write (a section without a file behind it).
+    fn report(patched: usize, failed: usize, unwritable: usize) -> PatchReport {
+        PatchReport {
+            patched: (0..patched).map(|i| BASE + i as u64 * 0x800).collect(),
+            failed: (0..failed).map(|i| (BASE + i as u64 * 0x800, "write_refused".to_string())).collect(),
+            unwritable: (0..unwritable)
+                .map(|i| Unpatched {
+                    array: BASE + i as u64 * 0x800,
+                    reason: "shared_section_report_only".into(),
+                    region: "rw-s [mapped]".into(),
+                })
+                .collect(),
+            ..PatchReport::default()
+        }
+    }
+
+    #[test]
+    fn only_a_complete_report_is_ready() {
+        // `Ready` is emitted from `complete()` alone; the decision only says whether the pass carries on, retries or
+        // gives up, so a complete pass must carry on and an incomplete one must not be complete
+        let after = LOGIN_WINDOW + Duration::from_secs(1);
+        let complete = report(2, 0, 0);
+        assert!(complete.complete(), "{complete:?}");
+        assert_eq!(next_step(&complete, true, after, 2), Next::Continue);
+        // one store written, one in a section we may not write: the session may not say `Ready`
+        let mixed = report(1, 0, 1);
+        assert!(!mixed.complete(), "{mixed:?}");
+        assert_eq!(next_step(&mixed, true, after, 2), Next::Continue);
+        // a store that kept Blizzard's key
+        let refused = report(0, 1, 0);
+        assert!(!refused.complete(), "{refused:?}");
+        assert_eq!(next_step(&refused, true, after, 1), Next::Retry);
+    }
+
+    #[test]
+    fn strict_gives_up_on_only_unwritable_stores_after_the_window() {
+        let after = LOGIN_WINDOW + Duration::from_secs(1);
+        let shared = report(0, 0, 1);
+        assert_eq!(next_step(&shared, true, after, 1), Next::GiveUp);
+        // before the window the pass keeps watching instead of aborting the start
+        assert_eq!(next_step(&shared, true, Duration::from_secs(1), 1), Next::Continue);
+        // not strict: watch for the rest of the session, never `Ready`
+        assert_eq!(next_step(&shared, false, after, 1), Next::Continue);
+        // one writable store next to the shared one: the start is not given up
+        let mixed = report(1, 0, 1);
+        assert_ne!(next_step(&mixed, true, after, 2), Next::GiveUp);
+        // nothing found at all is the other abort (no key store), not this one
+        assert_eq!(next_step(&report(0, 0, 0), true, after, 0), Next::Continue);
+    }
+
+    #[test]
+    fn a_section_without_a_file_is_reported_only() {
+        // Windows: pagefile-backed memory the client allocated itself. 1.4.6 wrote it; the policy only reports it now
+        let (perm, name, backed, scratch) = classify(SectionKind::Section, false, None);
+        assert_eq!((perm, name.as_str(), backed, scratch), ("rw-s", "[mapped]", false, WRITE_SHARED_SECTION));
+        let region = Region { lo: BASE, hi: BASE + 0x1000, perm, name, backed, scratch };
+        assert!(!region.writable(), "a section with no file behind it is report-only");
+        assert_eq!(region.unwritable_reason(), "shared_section_report_only");
+    }
+
+    #[test]
+    fn a_section_of_a_file_on_disk_stays_shared_and_read_only() {
+        let path = "\\Device\\HarddiskVolume3\\games\\_forever_\\Wow.exe".to_string();
+        let (perm, name, backed, scratch) = classify(SectionKind::Section, false, Some(path.clone()));
+        assert_eq!((perm, name.as_str(), backed, scratch), ("rw-s", path.as_str(), true, false));
+        let region = Region { lo: BASE, hi: BASE + 0x1000, perm, name, backed, scratch };
+        assert!(!region.writable(), "a write would reach the file behind it");
+        assert_eq!(region.unwritable_reason(), "shared_file");
+    }
+
+    #[test]
+    fn a_copy_on_write_section_stays_writable() {
+        let path = "\\Device\\HarddiskVolume3\\games\\_forever_\\Wow.exe".to_string();
+        let (perm, name, backed, scratch) = classify(SectionKind::Section, true, Some(path.clone()));
+        assert_eq!((perm, name.as_str(), backed, scratch), ("rw-s", path.as_str(), false, true));
+        let region = Region { lo: BASE, hi: BASE + 0x1000, perm, name, backed, scratch };
+        assert!(region.writable(), "the write stays inside the client");
+    }
+
+    #[test]
+    fn an_image_and_private_memory_are_written() {
+        let (perm, name, backed, scratch) = classify(SectionKind::Image, false, None);
+        assert_eq!((perm, name.as_str(), backed, scratch), ("rw-p", "[image]", false, false));
+        let (perm, name, backed, scratch) = classify(SectionKind::Private, false, None);
+        assert_eq!((perm, name.as_str(), backed, scratch), ("rw-p", "", false, false));
+    }
+
+    #[test]
+    fn the_patch_budget_stays_inside_the_servers_wait() {
+        assert_eq!(PATCH_ATTEMPTS, 3);
+        assert_eq!(PATCH_RETRY, Duration::from_millis(100));
+        assert_eq!(PATCH_BUDGET, Duration::from_millis(2000));
+        // the pauses of one store have to fit in the budget ...
+        assert!(PATCH_RETRY * (PATCH_ATTEMPTS - 1) < PATCH_BUDGET);
+        // ... and the budget has to stay well inside Network.EnterEncryptedModeDelay (zzz-local.conf: 6000 ms)
+        assert!((PATCH_BUDGET.as_millis() as u64) < SERVER_ENTER_ENCRYPTED_DELAY_MS);
     }
 
     #[test]
@@ -895,9 +1639,11 @@ mod tests {
         assert!(!stores[0].region.writable(), "{stores:?}");
         assert!(stores[0].whereabouts().contains("r--p "), "{}", stores[0].whereabouts());
 
-        let report = p.patch_all(&heap, &stores);
+        let report = p.patch_all(&heap, &stores, PatchMode::AlreadySuspended);
         assert!(report.patched.is_empty(), "{report:?}");
         assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!(report.unwritable.len(), 1, "{report:?}");
+        assert_eq!(report.unwritable[0].reason, "read_only");
         assert_eq!(p.scan(&heap)[0].state, State::Original);
     }
 
@@ -917,7 +1663,7 @@ mod tests {
         let stores = p.scan_hot(&heap);
         assert_eq!(stores.len(), 1, "{stores:?}");
         assert_eq!(stores[0].array, BASE + offset as u64, "{stores:?}");
-        let report = p.patch_all(&heap, &stores);
+        let report = p.patch_all(&heap, &stores, PatchMode::AlreadySuspended);
         assert_eq!(report.patched.len(), 1, "{report:?}");
         assert_eq!(p.scan_hot(&heap)[0].state, State::Patched);
     }
@@ -967,7 +1713,7 @@ mod tests {
         heap.regions.push((0x1000, 0x2000, true, false, ""));
         let found = p.login_scan(&heap, &mut seen, false);
         let started = Instant::now();
-        let report = p.patch_all(&heap, &found);
+        let report = p.patch_all(&heap, &found, PatchMode::AlreadySuspended);
         assert!(report.failed.is_empty(), "{report:?}");
         assert_eq!(report.patched.len(), 1, "{report:?}");
         assert!(started.elapsed() < Duration::from_millis(100), "{:?}", started.elapsed());
@@ -978,7 +1724,7 @@ mod tests {
         let p = patcher("CD");
         let heap = Heap::with_stores(&shipped_keys());
         let stores = p.scan(&heap);
-        assert!(p.patch_all(&heap, &stores).failed.is_empty());
+        assert!(p.patch_all(&heap, &stores, PatchMode::AlreadySuspended).failed.is_empty());
         // the client rebuilds its table with Blizzard's key ("server key put back" in launcher.log)
         {
             let mut data = heap.data.borrow_mut();
@@ -988,7 +1734,7 @@ mod tests {
         let stores = p.scan(&heap);
         assert_eq!(stores.len(), 2, "{stores:?}");
         assert!(stores.iter().all(|f| f.state == State::Original), "{stores:?}");
-        let report = p.patch_all(&heap, &stores);
+        let report = p.patch_all(&heap, &stores, PatchMode::AlreadySuspended);
         assert_eq!(report.patched.len(), 2, "{report:?}");
         assert!(p.scan(&heap).iter().all(|f| f.state == State::Patched));
     }
@@ -1018,9 +1764,101 @@ mod tests {
         let heap = Refusing(Heap::with_stores(&shipped_keys()));
         let stores = p.scan(&heap);
         assert_eq!(stores.len(), 2, "{stores:?}");
-        let report = p.patch_all(&heap, &stores);
+        let report = p.patch_all(&heap, &stores, PatchMode::AlreadySuspended);
         assert!(report.patched.is_empty(), "{report:?}");
         assert_eq!(report.failed.len(), 2, "{report:?}");
+        assert!(report.unwritable.is_empty(), "a write the mapping allows, refused by the client: {report:?}");
+        assert!(!report.complete(), "{report:?}");
+        assert_eq!(report.attempts, 2, "one refused write per store: {report:?}");
+    }
+
+    /// A client whose store cannot be read for the first `blind` reads (the region is mapped, the page is not there
+    /// yet) and is readable afterwards.
+    struct Blind {
+        heap: Heap,
+        blind: Cell<u32>,
+    }
+
+    impl Memory for Blind {
+        fn regions(&self) -> Vec<Region> {
+            self.heap.regions()
+        }
+        fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
+            if self.blind.get() > 0 {
+                self.blind.set(self.blind.get() - 1);
+                return None;
+            }
+            self.heap.read(addr, len)
+        }
+        fn write(&self, addr: u64, data: &[u8]) -> bool {
+            self.heap.write(addr, data)
+        }
+        fn alive(&self) -> bool {
+            true
+        }
+        fn pid(&self) -> u32 {
+            1
+        }
+    }
+
+    #[test]
+    fn patch_attempts_are_bounded_and_the_third_read_succeeds() {
+        let p = patcher("CD");
+        let heap = Heap::with_store_in(&new_keys(0x80), 0x100, vec![(0, 0x1000, true, false, "")]);
+        let mem = Blind { heap, blind: Cell::new(2) };
+        let started = Instant::now();
+        let out = p.patch(&mem, BASE + 0x100, PatchMode::AlreadySuspended, started + PATCH_BUDGET);
+        assert!(out.result.is_ok(), "{:?}", out.result);
+        assert_eq!(out.attempts, 3, "two blind reads, then the write");
+        assert!(started.elapsed() < PATCH_BUDGET, "{:?}", started.elapsed());
+        assert_eq!(p.scan(&mem)[0].state, State::Patched);
+    }
+
+    #[test]
+    fn a_store_that_never_becomes_readable_stops_after_three_attempts() {
+        let p = patcher("CD");
+        let heap = Heap::with_store_in(&new_keys(0x80), 0x100, vec![(0, 0x1000, true, false, "")]);
+        let mem = Blind { heap, blind: Cell::new(u32::MAX) };
+        let started = Instant::now();
+        let out = p.patch(&mem, BASE + 0x100, PatchMode::AlreadySuspended, started + PATCH_BUDGET);
+        assert!(out.result.is_err(), "{:?}", out.result);
+        assert_eq!(out.attempts, PATCH_ATTEMPTS, "twenty tries at 300 ms is what this replaces");
+        assert!(started.elapsed() < PATCH_BUDGET, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_refused_write_resumes_the_client() {
+        // the suspend guard has to start the client again on the error path. The real suspend is Windows-only, so the
+        // counters are 0 on this host - but they must match on every path that stopped the client (Windows CI)
+        struct Refusing(Heap);
+
+        impl Memory for Refusing {
+            fn regions(&self) -> Vec<Region> {
+                self.0.regions()
+            }
+            fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
+                self.0.read(addr, len)
+            }
+            fn write(&self, _: u64, _: &[u8]) -> bool {
+                false
+            }
+            fn alive(&self) -> bool {
+                true
+            }
+            fn pid(&self) -> u32 {
+                1
+            }
+        }
+
+        let p = patcher("CD");
+        let mem = Refusing(Heap::with_store_in(&new_keys(0x80), 0x100, vec![(0, 0x1000, true, false, "")]));
+        let out = p.patch(&mem, BASE + 0x100, PatchMode::SuspendPerWrite, Instant::now() + PATCH_BUDGET);
+        assert!(out.result.is_err(), "{:?}", out.result);
+        assert_eq!(out.resumed, out.suspended, "the guard resumes on the error path");
+        // a client that is already suspended is not stopped a second time
+        let out = p.patch(&Refusing(Heap::with_store_in(&new_keys(0x80), 0x100, vec![(0, 0x1000, true, false, "")])),
+                          BASE + 0x100, PatchMode::AlreadySuspended, Instant::now() + PATCH_BUDGET);
+        assert_eq!((out.suspended, out.resumed), (0, 0), "patch_now's caller suspends");
     }
 }
 

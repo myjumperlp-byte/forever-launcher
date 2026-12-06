@@ -211,11 +211,35 @@ pub fn spawn(settings: &Settings, copy: &Path) -> Result<(Child, PathBuf), Strin
         .arg("--env").arg(format!("FOREVER_SERVER_KEY={}", server.public_key))
         .arg("--env").arg(format!("FOREVER_REGION_GROUP={}", server.region_group))
         .arg("--env").arg(format!("FOREVER_PATCH_LOG={}", log.display()))
+        // the library stamps every line with the same version and session id as launcher.log and session.log
+        .arg("--env").arg(format!("FOREVER_LAUNCHER_VERSION={}", env!("CARGO_PKG_VERSION")))
+        .arg("--env").arg(format!("FOREVER_SESSION_ID={}", crate::config::session_id()))
         .arg("-a").arg(copy)
         .args(["--args", "-launcherlogin", "-config", WTF_NAME])
         .spawn()
         .map_err(|e| tf("launch_failed", &[&"World of Warcraft", &e]))?;
     Ok((child, log))
+}
+
+/// The message of one keypatch.log line. The library writes
+/// `2026-12-05T16:05:28Z [forever] v1.4.8 pid=23456 session=9f3a1c7b2d4e6a80 server key written ...`; the stamp and
+/// the three metadata tokens are not part of what the player sees. A line of an older library (no metadata) is taken
+/// as it is, so an old dylib still works. None for a line without the marker or without a message.
+fn keypatch_message(line: &str) -> Option<String> {
+    let (_, rest) = line.split_once("[forever] ")?;
+    let trimmed = rest.trim();
+    let mut parts = trimmed.splitn(4, ' ');
+    let first = parts.next()?;
+    let message = if first.starts_with('v') {
+        let (pid, session) = (parts.next()?, parts.next()?);
+        if !pid.starts_with("pid=") || !session.starts_with("session=") {
+            return Some(trimmed.to_string());
+        }
+        parts.next().unwrap_or("").trim()
+    } else {
+        trimmed
+    };
+    (!message.is_empty()).then(|| message.to_string())
 }
 
 /// Follows keypatch.log until the game closes. `emit(kind, message)`: "log", "ready".
@@ -236,9 +260,8 @@ pub fn watch(mut child: Child, log: &Path, mut emit: impl FnMut(&'static str, St
         }
         while let Some(end) = pending.find('\n') {
             let line: String = pending.drain(..=end).collect();
-            // "HH:MM:SS [forever] message"
-            let msg = line.split_once("[forever] ").map(|(_, m)| m).unwrap_or(&line).trim().to_string();
             loaded = true;
+            let Some(msg) = keypatch_message(&line) else { continue };
             if msg.starts_with("server key written") || msg.starts_with("server key put back") {
                 emit("log", msg);
                 emit("ready", t("ready").into());
@@ -261,7 +284,28 @@ pub fn watch(mut child: Child, log: &Path, mut emit: impl FnMut(&'static str, St
 
 #[cfg(test)]
 mod tests {
-    use super::encrypt_ticket;
+    use super::{encrypt_ticket, keypatch_message};
+
+    #[test]
+    fn keypatch_log_metadata_is_not_part_of_the_message() {
+        let line = "2026-12-05T16:05:28Z [forever] v1.4.8 pid=23456 session=9f3a1c7b2d4e6a80 server key written (group 8) at 0x7f000000\n";
+        assert_eq!(keypatch_message(line).as_deref(), Some("server key written (group 8) at 0x7f000000"));
+        // the trigger in `watch` runs on the cleaned message
+        assert!(keypatch_message(line).unwrap().starts_with("server key written"));
+        let put_back = "2026-12-05T16:31:29Z [forever] v1.4.8 pid=23456 session=9f3a1c7b2d4e6a80 server key put back\n";
+        assert_eq!(keypatch_message(put_back).as_deref(), Some("server key put back"));
+    }
+
+    #[test]
+    fn a_line_of_an_older_library_is_taken_as_it_is() {
+        assert_eq!(keypatch_message("11:05:28 [forever] waiting for the key store...\n").as_deref(),
+                   Some("waiting for the key store..."));
+        // an old line still triggers `ready`: the message is not hidden behind metadata it does not have
+        let old = "11:05:28 [forever] server key written (group 8) at 0x7f000000\n";
+        assert!(keypatch_message(old).unwrap().starts_with("server key written"));
+        assert!(keypatch_message("a line without the marker").is_none());
+        assert!(keypatch_message("2026-12-05T16:05:28Z [forever] v1.4.8 pid=1 session=2\n").is_none());
+    }
 
     // reference: PBKDF2 from Python hashlib + `openssl enc -aes-128-cbc`, the pair validated in game
     #[test]

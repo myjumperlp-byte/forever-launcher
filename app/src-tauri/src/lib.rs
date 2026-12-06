@@ -466,9 +466,12 @@ async fn launch(app: &AppHandle, settings: Settings) -> Result<(), String> {
                     } else {
                         "patcher: key written before the client started"
                     });
-                    if !report.failed.is_empty() {
-                        let (array, why) = &report.failed[0];
+                    // no store in the image is a normal start (the client builds its table at the login), so only a
+                    // store that was found and not written is worth a warning - with its reason, not just the address
+                    if let Some((array, why)) = report.failed.first() {
                         emit(&app, "warn", tf("key_patch_incomplete", &[&format!("{array:#x}"), why]));
+                    } else if let Some(f) = report.unwritable.first() {
+                        emit(&app, "warn", tf("key_patch_incomplete", &[&format!("{:#x}", f.array), &f.reason]));
                     }
                 }
                 emit(&app, "running", t("running"));
@@ -585,6 +588,9 @@ fn wait_for_client(child_pid: u32) -> Option<patcher::ProcessMemory> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let settings = Settings::load();
+    // every log line carries date, version, client build, pid and session id: fixed before the first line, so the
+    // `update:`/`auth:`/`patcher:` lines of one start can be matched against a crash report
+    config::init_log_context(config::installed_version(&settings.resolved_game_dir()));
     // before the window: a downloaded update is swapped in and the new build takes over. The noUpdate setting
     // pins the running build (one that kept changing on its own left players with four builds a day)
     if !settings.no_update {
@@ -601,6 +607,14 @@ pub fn run() {
             .map(|(installed, _)| installed)
             .unwrap_or_else(|| "unknown".into()),
     ));
+    // session.log starts with the start itself, not only with the first patch: the file then names the settings the
+    // start ran with (strict or not, update pinned or not) next to the patch and exit lines
+    config::session_log(&serde_json::json!({
+        "event": "start",
+        "strict": settings.strict,
+        "no_update": settings.no_update,
+        "game_dir": settings.game_dir,
+    }));
     // a new login epoch drops the saved token once: the player types the password, which is what makes the server
     // store the 64-byte Battle.net key again
     let forced_login = config::enforce_auth_epoch();

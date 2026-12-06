@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Public half of the Ed25519 key built into stock TrinityCore (used by the forever branch too).
 pub const STOCK_PUBLIC_KEY: &str = "02596F0D0C061A8B30745988FD72C59E29EC367FB0F341F28E0F08D037BAFC69";
@@ -152,26 +153,132 @@ pub fn log_file(name: &str, fresh: bool) -> Option<std::fs::File> {
     opts.open(dir.join(name)).ok()
 }
 
-/// One line in launcher.log (what was written where and how the start went), so a wrong portal or a failing
-/// umu can be read without a terminal.
-pub fn log_line(message: impl AsRef<str>) {
-    use std::io::Write;
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let stamp = format!("{:02}:{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60, secs % 60);
-    if let Some(mut file) = log_file("launcher.log", false) {
-        let _ = writeln!(file, "{stamp} {}", message.as_ref());
+/// What every log line carries, fixed once per process: the launcher version, the client build, the pid and a session
+/// id. Without the id, a crash report, a `launcher.log` line and a `session.log` line of the same start cannot be
+/// matched without guessing; the builds before 1.4.8 only wrote a time of day, without a date.
+#[derive(Clone, Debug)]
+pub struct LogContext {
+    pub version: &'static str,
+    pub client: String,
+    pub pid: u32,
+    pub session: String,
+}
+
+impl LogContext {
+    fn new(client: Option<String>) -> Self {
+        Self {
+            version: env!("CARGO_PKG_VERSION"),
+            client: client.filter(|c| !c.trim().is_empty()).unwrap_or_else(|| "unknown".into()),
+            pid: std::process::id(),
+            // no new dependency: `rand` is already here, and 64 random bits make two starts of one player collide
+            // with a probability that does not matter for a log
+            session: format!("{:016x}", rand::random::<u64>()),
+        }
     }
 }
 
+static LOG_CONTEXT: OnceLock<LogContext> = OnceLock::new();
+
+/// Fixes the log context of this process: `run()` calls it before the first line, with the client build of the
+/// installed game (`None` when there is no install yet).
+pub fn init_log_context(client: Option<String>) -> &'static LogContext {
+    LOG_CONTEXT.get_or_init(|| LogContext::new(client))
+}
+
+/// The context for code that logs before `run()` did.
+fn log_context() -> &'static LogContext {
+    LOG_CONTEXT.get_or_init(|| LogContext::new(None))
+}
+
+/// This start's session id: the macOS keypatch library gets it and writes it into every `keypatch.log` line.
+pub fn session_id() -> &'static str {
+    &log_context().session
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// `2026-12-05T16:05:28Z`: UTC with its date, so lines of two days apart cannot be mixed up. RFC3339 needs the
+/// calendar, and a date crate for four numbers is not worth a dependency - days-to-date is the usual conversion
+/// (Howard Hinnant's algorithm), tested against known epochs below.
+pub fn rfc3339_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", rem / 3600, (rem / 60) % 60, rem % 60)
+}
+
+/// Days since 1970-01-01 to (year, month, day) of the proleptic Gregorian calendar.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { yoe + era * 400 + 1 } else { yoe + era * 400 }, month, day)
+}
+
+/// One line in launcher.log (what was written where and how the start went), so a wrong portal or a failing
+/// umu can be read without a terminal. Every line carries date, version, client build, pid and session id.
+pub fn log_line(message: impl AsRef<str>) {
+    use std::io::Write;
+    if let Some(mut file) = log_file("launcher.log", false) {
+        let _ = writeln!(file, "{}", log_entry(log_context(), now_secs(), message.as_ref()));
+    }
+}
+
+/// One complete `launcher.log` line: the context first, then the message unchanged. Separate from the file, so the
+/// shape can be tested without writing into the player's folder.
+fn log_entry(ctx: &LogContext, secs: u64, message: &str) -> String {
+    format!("{} {message}", log_prefix(ctx, secs))
+}
+
+/// The part of a `launcher.log` line before the message: `2026-12-05T16:05:28Z v1.4.8 client=1.60.1.71309 pid=12345
+/// session=9f3a1c7b2d4e6a80`. Separate so the shape can be tested without writing into the player's folder.
+fn log_prefix(ctx: &LogContext, secs: u64) -> String {
+    format!("{} v{} client={} pid={} session={}", rfc3339_utc(secs), ctx.version, ctx.client, ctx.pid, ctx.session)
+}
+
+fn json_text(text: &str) -> serde_json::Value {
+    serde_json::Value::String(text.to_string())
+}
+
+/// One session.log line with this start's `ts`, `version`, `client`, `pid` and `session` added, or None when the entry
+/// carries no `event`: a JSON line that names no event cannot be read later, so it is not written.
+fn session_line(entry: &serde_json::Value, ctx: &LogContext, ts: &str) -> Option<serde_json::Value> {
+    let mut object = entry.as_object()?.clone();
+    if !object.contains_key("event") {
+        return None;
+    }
+    for (key, value) in [
+        ("ts", json_text(ts)),
+        ("version", json_text(ctx.version)),
+        ("client", json_text(&ctx.client)),
+        ("pid", serde_json::json!(ctx.pid)),
+        ("session", json_text(&ctx.session)),
+    ] {
+        object.entry(key.to_string()).or_insert(value);
+    }
+    Some(serde_json::Value::Object(object))
+}
+
 /// One JSON line in session.log: what a start did (patch time, key stores, restores, exit code, session time), so a
-/// start that went wrong can be read afterwards without a debugger. The file stays next to settings.json.
+/// start that went wrong can be read afterwards without a debugger. The file stays next to settings.json. The context
+/// fields are added here, so a caller only sets what is its own.
 pub fn session_log(entry: &serde_json::Value) {
     use std::io::Write;
+    let ctx = log_context();
+    let ts = rfc3339_utc(now_secs());
+    let Some(line) = session_line(entry, ctx, &ts) else {
+        log_line(format!("session.log: entry without event, not written: {entry}"));
+        return;
+    };
     if let Some(mut file) = log_file("session.log", false) {
-        let _ = writeln!(file, "{entry}");
+        let _ = writeln!(file, "{line}");
     }
 }
 
@@ -952,5 +1059,98 @@ mod live {
         println!("smoke session.log: {last}");
         let parsed: serde_json::Value = serde_json::from_str(&last).unwrap();
         assert_eq!(parsed["event"], "smoke");
+        // the context fields are what a crash report is matched by: they must be on every line
+        for key in ["ts", "version", "client", "pid", "session"] {
+            assert!(!parsed[key].is_null(), "{key} missing in {last}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+
+    fn context() -> LogContext {
+        LogContext {
+            version: "1.4.8",
+            client: "1.60.1.71309".into(),
+            pid: 12345,
+            session: "9f3a1c7b2d4e6a80".into(),
+        }
+    }
+
+    #[test]
+    fn rfc3339_utc_of_known_epochs() {
+        assert_eq!(rfc3339_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+        // crash 2 of the report, 11:31:29 local = 16:31:29 UTC
+        let crash = civil_epoch(2026, 12, 5, 16, 31, 29);
+        assert_eq!(rfc3339_utc(crash), "2026-12-05T16:31:29Z");
+        // a leap day, and the last second before the next one
+        assert_eq!(rfc3339_utc(civil_epoch(2024, 2, 29, 12, 0, 0)), "2024-02-29T12:00:00Z");
+        assert_eq!(rfc3339_utc(civil_epoch(2024, 3, 1, 0, 0, 0) - 1), "2024-02-29T23:59:59Z");
+    }
+
+    /// The reverse of `civil_from_days`, so the test can name a date instead of a number nobody can check.
+    fn civil_epoch(year: i64, month: u32, day: u32, hour: u64, minute: u64, second: u64) -> u64 {
+        let y = if month <= 2 { year - 1 } else { year };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+        let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        (days as u64) * 86_400 + hour * 3600 + minute * 60 + second
+    }
+
+    #[test]
+    fn session_line_carries_the_context() {
+        let line = session_line(&serde_json::json!({"event": "patched", "ms": 120}), &context(), "2026-12-05T16:05:28Z")
+            .expect("a line with an event is written");
+        assert_eq!(line["ts"], "2026-12-05T16:05:28Z");
+        assert_eq!(line["version"], "1.4.8");
+        assert_eq!(line["client"], "1.60.1.71309");
+        assert_eq!(line["pid"], 12345);
+        assert_eq!(line["session"], "9f3a1c7b2d4e6a80");
+        assert_eq!(line["event"], "patched");
+        assert_eq!(line["ms"], 120);
+    }
+
+    #[test]
+    fn session_line_keeps_a_client_the_caller_set() {
+        let entry = serde_json::json!({"event": "exit", "client": "1.60.1.70938"});
+        let line = session_line(&entry, &context(), "2026-12-05T16:05:28Z").unwrap();
+        assert_eq!(line["client"], "1.60.1.70938");
+    }
+
+    #[test]
+    fn session_line_without_an_event_is_not_written() {
+        assert!(session_line(&serde_json::json!({"ms": 1}), &context(), "2026-12-05T16:05:28Z").is_none());
+        assert!(session_line(&serde_json::json!("text"), &context(), "2026-12-05T16:05:28Z").is_none());
+    }
+
+    #[test]
+    fn the_log_prefix_names_date_version_client_pid_and_session() {
+        let prefix = log_prefix(&context(), civil_epoch(2026, 12, 5, 16, 5, 28));
+        assert_eq!(prefix, "2026-12-05T16:05:28Z v1.4.8 client=1.60.1.71309 pid=12345 session=9f3a1c7b2d4e6a80");
+    }
+
+    #[test]
+    fn a_log_line_is_the_context_then_the_message_unchanged() {
+        let line = log_entry(&context(), civil_epoch(2026, 12, 5, 16, 5, 28), "launcher: 1.4.8 (update allowed)");
+        assert_eq!(
+            line,
+            "2026-12-05T16:05:28Z v1.4.8 client=1.60.1.71309 pid=12345 session=9f3a1c7b2d4e6a80 launcher: 1.4.8 (update allowed)"
+        );
+        // the shape the report's `grep -Ev` looks for: date, version, client, pid, session, then the message
+        assert!(line.starts_with("2026-12-05T16:05:28Z v1.4.8 client=1.60.1.71309 pid=12345 session=9f3a1c7b2d4e6a80 "));
+    }
+
+    #[test]
+    fn the_session_id_is_sixteen_hex_characters() {
+        let id = LogContext::new(None).session;
+        assert_eq!(id.len(), 16, "{id}");
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+        assert_eq!(LogContext::new(None).client, "unknown");
     }
 }

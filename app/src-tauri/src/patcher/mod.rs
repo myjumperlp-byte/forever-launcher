@@ -331,10 +331,16 @@ fn next_step(report: &PatchReport, strict: bool, elapsed: Duration, found: usize
     if strict && all_unwritable && elapsed > LOGIN_WINDOW {
         return Next::GiveUp;
     }
-    if report.failed.is_empty() {
-        Next::Continue
-    } else {
+    // a store that cannot be written is in `failed` too, but it is no refused write: retrying it could never
+    // succeed, so only the remaining entries ask for a retry
+    let refused = report.failed.iter().any(|(array, _)| {
+        !report.unwritable.iter().any(|u| u.array == *array)
+            && !report.report_only.iter().any(|u| u.array == *array)
+    });
+    if refused {
         Next::Retry
+    } else {
+        Next::Continue
     }
 }
 
@@ -681,6 +687,11 @@ impl Patcher {
                 if f.region.report_only() {
                     report.report_only.push(entry);
                 } else {
+                    // named in `failed` as well: "found and not written" is the fact a caller must not miss - in
+                    // 1.4.8 such a store was in neither list, so `Ready` stood for a client that kept Blizzard's key.
+                    // `next_step` and the watcher keep the entry out of the retry and out of the "write refused"
+                    // line: a retry could never succeed here
+                    report.failed.push((entry.array, entry.reason.clone()));
                     report.unwritable.push(entry);
                 }
                 continue;
@@ -1008,6 +1019,13 @@ impl Patcher {
                 }
             }
             for (array, why) in &report.failed {
+                // a store that cannot be written is listed in `failed` too but is named by its own line above
+                // (`key_store_unwritable`), with the reason of the mapping, not of a write
+                if report.unwritable.iter().any(|u| u.array == *array)
+                    || report.report_only.iter().any(|u| u.array == *array)
+                {
+                    continue;
+                }
                 if said_failed.insert(*array) {
                     emit(Event::Log(tf("key_write_failed_at", &[&format!("{array:#x}"), why])));
                 }
@@ -1495,9 +1513,16 @@ mod tests {
 
         let report = p.patch_all(&heap, &stores, PatchMode::AlreadySuspended);
         assert!(report.patched.is_empty(), "nothing to write: {report:?}");
-        assert!(report.failed.is_empty(), "{report:?}");
+        // found and not written: named in `failed` as well, so a caller cannot miss it. It is no refused write, so
+        // the pass must carry on instead of retrying a store that can never be written
+        assert_eq!(report.failed.len(), 1, "{report:?}");
+        assert_eq!(report.failed[0].1, "shared_file", "{report:?}");
         assert_eq!(report.unwritable.len(), 1, "{report:?}");
         assert_eq!(report.unwritable[0].reason, "shared_file");
+        // strict, only a store that can never be written, after the window: the start is given up (1.4.8 kept
+        // scanning); inside the window the pass keeps watching instead
+        assert_eq!(next_step(&report, true, LOGIN_WINDOW + Duration::from_secs(1), 1), Next::GiveUp, "{report:?}");
+        assert_eq!(next_step(&report, true, Duration::from_secs(1), 1), Next::Continue, "{report:?}");
         assert!(!report.complete(), "{report:?}");
         let after = p.scan(&heap);
         assert_eq!(after[0].state, State::Original, "the file-backed mapping must stay untouched");
@@ -1922,9 +1947,16 @@ mod tests {
 
         let report = p.patch_all(&heap, &stores, PatchMode::AlreadySuspended);
         assert!(report.patched.is_empty(), "{report:?}");
-        assert!(report.failed.is_empty(), "{report:?}");
+        // the three things 1.4.8 got wrong, end to end through `patch_all`: the store is named as not written
+        // (`failed`), `complete()` is false (`Ready` stays away), and `strict` gives the start up after the window
+        assert_eq!(report.failed.len(), 1, "{report:?}");
+        assert_eq!(report.failed[0].1, "read_only", "{report:?}");
         assert_eq!(report.unwritable.len(), 1, "{report:?}");
         assert_eq!(report.unwritable[0].reason, "read_only");
+        assert!(!report.complete(), "{report:?}");
+        let after = LOGIN_WINDOW + Duration::from_secs(1);
+        assert_eq!(next_step(&report, true, after, 1), Next::GiveUp, "{report:?}");
+        assert_eq!(next_step(&report, false, after, 1), Next::Continue, "{report:?}");
         assert_eq!(p.scan(&heap)[0].state, State::Original);
     }
 

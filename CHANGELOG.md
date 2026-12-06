@@ -3,6 +3,18 @@
 Neueste Version oben. Die Release-Notes je Version stehen auf der GitHub-Release-Seite. Die ausführliche Analyse
 der Abstürze 1.4.0–1.4.8 enthält Kontodaten und wird nicht mit diesem Repository verteilt.
 
+## 1.4.11 — 2026-12-06
+
+Nicht schreibbare Stores sind im Report als „gefunden, nicht geschrieben“ sichtbar.
+
+- **`unwritable`-Stores stehen zusätzlich in `report.failed`.** In 1.4.8 führte sie keine der beiden Listen, sodass
+  `Ready` für einen Client stehen konnte, der Blizzards Schlüssel behielt. `complete()` bleibt `false`, und der
+  `patch_now`-Warnpfad nennt Adresse und Grund.
+- **Kein Retry für einen Store, der nie geschrieben werden kann:** `next_step` fragt nur die verbleibenden
+  `failed`-Einträge, und der Watcher schreibt dafür keine „write refused“-Zeile.
+- **`strict` bricht weiterhin ab**, wenn nur nicht schreibbare Stores gefunden wurden (Fenster 60 s). Belegt in
+  `a_read_only_page_is_reported_but_not_written` und `a_shared_mapping_of_a_file_is_read_but_not_written`.
+
 ## 1.4.10 — 2026-12-06
 
 Key-Patcher: die Suche liest nur noch den neuen Teil einer gewachsenen Region.

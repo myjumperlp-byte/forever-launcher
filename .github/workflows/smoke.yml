@@ -1,8 +1,8 @@
 name: Smoke (Windows)
 
-# Proves the start path on a real Windows machine, not only at compile time: the published 1.4.7 installer is
-# installed and started, and the live tests run the same 1.4.7 code against the published server. No release is
-# built or published here.
+# Proves the start path on a real Windows machine, not only at compile time: the installer this commit builds is
+# installed and started, and the live tests run the same commit against the published server. Nothing is published
+# here, so this is the check that can run before a tag exists.
 
 on:
   workflow_dispatch:
@@ -48,15 +48,22 @@ jobs:
         shell: bash
         run: cargo test --lib -- --nocapture --test-threads=1 2>&1 | tee ../../smoke-tests.log
 
-      # the published binary itself: installed silently, started, its launcher.log read (it names the version)
-      - name: Published 1.4.7 installer
+      # the installer this commit builds - the very file the release publishes under the same name
+      - name: Build the Windows installer
+        working-directory: app
+        shell: bash
+        run: npx --yes @tauri-apps/cli@2 build --bundles nsis
+
+      # installed silently, started, its launcher.log read (it names the version)
+      - name: The installer of this commit
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          Invoke-WebRequest -OutFile setup.exe "https://github.com/myjumperlp-byte/forever-launcher/releases/download/v1.4.7/Legacy-of-Azeroth-Setup-Windows-x64.exe"
-          # a downloaded file carries Mark-of-the-Web: without this the silent installer waits on a SmartScreen
-          # decision nobody can click in this session (the first smoke hung exactly there)
-          Unblock-File setup.exe
+          $version = (Select-String -Path app/src-tauri/Cargo.toml -Pattern '^version = "(.+)"').Matches.Groups[1].Value
+          $built = Get-ChildItem app/src-tauri/target/release/bundle/nsis -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $built) { throw "the build produced no NSIS installer" }
+          Write-Host "=== installer $($built.Name), launcher $version"
+          Copy-Item $built.FullName setup.exe
           $install = Start-Process -PassThru setup.exe -ArgumentList "/S"
           if (-not $install.WaitForExit(120000)) {
             Write-Host "the silent installer did not exit within 2 min in this non-interactive session, ending it"
@@ -70,8 +77,8 @@ jobs:
           & "C:\Program Files\7-Zip\7z.exe" x setup.exe -opayload -y | Select-Object -Last 3
           $exe = Get-ChildItem payload -Recurse -Filter "*.exe" |
             Where-Object { $_.Name -notlike "uninstall*" -and $_.Name -notlike "*Setup*" } | Select-Object -First 1
-          if (-not $exe) { throw "the published installer's payload holds no launcher" }
-          Write-Host "=== starting the published $($exe.FullName)"
+          if (-not $exe) { throw "the installer's payload holds no launcher" }
+          Write-Host "=== starting the installed $($exe.FullName)"
           $p = Start-Process -PassThru $exe.FullName
           Start-Sleep -Seconds 25
           if ($p.HasExited) {
@@ -84,10 +91,10 @@ jobs:
           New-Item -ItemType Directory -Force smoke-logs | Out-Null
           Copy-Item (Join-Path $cfg "launcher.log") smoke-logs/ -ErrorAction SilentlyContinue
           Copy-Item (Join-Path $cfg "session.log") smoke-logs/ -ErrorAction SilentlyContinue
-          Write-Host "=== launcher.log of the published 1.4.7"
+          Write-Host "=== launcher.log of the installed $version"
           Get-Content (Join-Path $cfg "launcher.log") -Tail 15
-          if (-not (Select-String -Quiet -Path (Join-Path $cfg "launcher.log") -Pattern "launcher: 1.4.7")) {
-            throw "the published binary did not log its version"
+          if (-not (Select-String -Quiet -Path (Join-Path $cfg "launcher.log") -Pattern "launcher: $version")) {
+            throw "the installed binary did not log its version"
           }
 
       - uses: actions/upload-artifact@v4

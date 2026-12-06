@@ -100,13 +100,15 @@ jobs:
           [ -n "$version" ] && config=(--config "{\"version\":\"$version\"}")
           npx --yes @tauri-apps/cli@2 build --bundles ${{ matrix.bundles }} ${{ matrix.target && format('--target {0}', matrix.target) || '' }} "${config[@]}"
 
-      # the download players see carries the launcher's name, not the crate's binary name
-      - name: Name the Windows download
+      # the download players see is the NSIS installer this job built, under the name the release has always used:
+      # the bare forever-launcher.exe cannot be installed, uninstalled or found in the start menu
+      - name: Name the Windows installer
         if: runner.os == 'Windows'
         shell: bash
         run: |
           mkdir -p dist
-          cp app/src-tauri/target/release/forever-launcher.exe dist/Legacy-of-Azeroth-Setup-Windows-x64.exe
+          cp app/src-tauri/target/release/bundle/nsis/*-setup.exe dist/Legacy-of-Azeroth-Setup-Windows-x64.exe
+          ls -l dist/
 
       - uses: actions/upload-artifact@v4
         with:

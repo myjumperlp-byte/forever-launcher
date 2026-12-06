@@ -1,7 +1,7 @@
 # Changelog
 
-Neueste Version oben. Begründung und Belege je Punkt: `BERICHT-Launcher-1.4.0-bis-1.4.8-2026-12-06.md`,
-Umsetzungsstand: `P0-UMSETZUNG-STATUS-2026-12-06.md`.
+Neueste Version oben. Die Release-Notes je Version stehen auf der GitHub-Release-Seite. Die ausführliche Analyse
+der Abstürze 1.4.0–1.4.8 enthält Kontodaten und wird nicht mit diesem Repository verteilt.
 
 ## 1.4.9 — 2026-12-06
 

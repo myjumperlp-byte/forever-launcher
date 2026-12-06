@@ -1,2 +1,8 @@
 app/src-tauri/target/
 app/node_modules/
+
+# Analysis of the 1.4.0-1.4.8 crashes: names accounts, an internal host and a password fragment, so it stays out of
+# this public repository. The release notes carry what players need.
+BERICHT-Launcher-1.4.0-bis-1.4.8-2026-12-06.md
+P0-UMSETZUNG-STATUS-2026-12-06.md
+UMSETZUNGSPLAN-P0-2026-12-06.md

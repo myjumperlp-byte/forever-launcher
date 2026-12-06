@@ -182,12 +182,23 @@ pub async fn install() -> Result<String, String> {
     tokio::task::spawn_blocking(move || prepare(&version, &file, &dir)).await.map_err(|e| e.to_string())?
 }
 
+/// The shape the download takes before the next start: macOS unpacks the `.app` into `dir`, every other platform
+/// keeps the file as it came. Split out so `prepare` passes `dir` on every platform instead of using it only
+/// in the macOS build.
+#[cfg(target_os = "macos")]
+fn place(file: &Path, dir: &Path) -> Result<(&'static str, PathBuf), String> {
+    Ok(("app", unpack_app(file, dir)?))
+}
+
+/// Nothing to unpack: the download is the update; `dir` stays in the signature so both builds call `place` the same.
+#[cfg(not(target_os = "macos"))]
+fn place(file: &Path, _dir: &Path) -> Result<(&'static str, PathBuf), String> {
+    Ok(("file", file.to_path_buf()))
+}
+
 /// Puts the download into the shape the next start expects and records it.
 fn prepare(version: &str, file: &Path, dir: &Path) -> Result<String, String> {
-    #[cfg(target_os = "macos")]
-    let (kind, path) = ("app", unpack_app(file, dir)?);
-    #[cfg(not(target_os = "macos"))]
-    let (kind, path) = ("file", file.to_path_buf());
+    let (kind, path) = place(file, dir)?;
     let pending = Pending { version: version.to_string(), kind: kind.to_string(), path: path.to_string_lossy().into_owned() };
     let json = serde_json::to_vec(&pending).map_err(|e| e.to_string())?;
     std::fs::write(pending_file(), json).map_err(|e| format!("{} : {e}", pending_file().display()))?;

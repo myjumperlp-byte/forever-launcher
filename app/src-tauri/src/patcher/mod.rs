@@ -392,31 +392,39 @@ fn key_shaped(key: &[u8]) -> bool {
     key.iter().any(|b| *b != 0) && !key.iter().all(|b| (0x20..0x7f).contains(b))
 }
 
-/// `FOREVER_DUMP_STORES=1`: a store this session patched reads Blizzard's key again, so what it holds now, its region
-/// and the image copy `patch_now` patched before the start go to `store-dump.log` (Experiment 1 in
-/// `BERICHT-Launcher-1.4.0-bis-1.4.8-2026-12-06.md`). Off by default: it is a diagnostic, not a feature, and costs two
-/// 480-byte reads and a file write per rebuilt store.
+/// A store this session patched no longer carries the server key: what it holds now, its region and the image copy
+/// `patch_now` patched before the start go to `store-dump.log` (Experiment 1 in
+/// `BERICHT-Launcher-1.4.0-bis-1.4.8-2026-12-06.md`). On by default in this test build - it is the one thing the next
+/// crash report cannot do without - and costs two 480-byte reads and a file write per rebuilt store.
+/// `FOREVER_DUMP_STORES=0` turns it off.
 fn dump_stores() -> bool {
-    std::env::var_os("FOREVER_DUMP_STORES").is_some_and(|v| v != "0")
+    std::env::var_os("FOREVER_DUMP_STORES").map_or(true, |v| v != "0")
 }
 
 /// How many rebuilds one session dumps: a store the client resets on every pass would otherwise write a file of
 /// megabyte size at the pass rate.
 const DUMP_LIMIT: u32 = 8;
 
-/// What the test build does when `FOREVER_WRITEBACK` is unset: it patches before the login and then never writes into
-/// the client again. The reported crash follows the re-patch by a few seconds (report 11.6), so the re-patch is off
-/// unless it is asked for. The switch only ever removes writes; it never changes the first patch.
+/// What this test build does: it patches before the login and then never writes into the client again. The reported
+/// crash follows the re-patch by seconds (report 11.6), so the re-patch is off - in V3 with no switch at all, because
+/// a variable left over from the earlier A/B selected the other arm and made a test run look like a failure of the
+/// test. The first patch is unchanged.
 const WRITEBACK_DEFAULT: bool = false;
 
-/// `FOREVER_WRITEBACK=1`: the 1.4.12 behaviour (repair a store the client rebuilds) for an A/B. Unset keeps
-/// `WRITEBACK_DEFAULT`, `0` turns it off explicitly, any other value turns it on.
-fn writeback_enabled(value: Option<&str>) -> bool {
-    match value {
-        Some("0") => false,
-        Some(_) => true,
-        None => WRITEBACK_DEFAULT,
-    }
+/// The build tag `launcher.log` and `session.log` carry: `v1.4.12` is the stable build and every test build alike, so
+/// the tag is the only thing a copied log (or a screenshot) can be sorted by.
+const BUILD_TAG: &str = "test3";
+
+/// The re-patch of a store the client sets back after the login. No value turns it on: the switch only ever removes
+/// writes, and this build removed them for good.
+fn writeback_enabled(_value: Option<&str>) -> bool {
+    WRITEBACK_DEFAULT
+}
+
+/// `FOREVER_WRITEBACK` was set (and is not `0`): said once per start, so nobody believes the variable still selects
+/// the 1.4.12 behaviour.
+fn writeback_asked_for(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v != "0")
 }
 
 /// `480` bytes as 30 lines of `0000  01 02 …  |................|`, for `store-dump.log`.
@@ -555,6 +563,16 @@ impl Patcher {
     /// The state of the store at `array`, read fresh from the client.
     fn state(&self, mem: &dyn Memory, array: u64) -> State {
         mem.read(array, BLOCK).and_then(|raw| self.state_of_block(&raw)).map_or(State::Invalid, |(state, _)| state)
+    }
+
+    /// Whether the block at `array` is still the table the client ships itself, entry by entry, or memory that only
+    /// looks like one. `state_of_block`'s second value is `true` for a build whose keys the shipped ones no longer
+    /// describe, so it is inverted here: this is the question the log has to answer before a re-patch is trusted.
+    /// `None`: the block is no longer a key store at all.
+    fn shipped_at(&self, mem: &dyn Memory, array: u64) -> Option<bool> {
+        mem.read(array, BLOCK)
+            .and_then(|raw| self.state_of_block(&raw))
+            .map(|(_, other)| !other)
     }
 
     /// One pass over every writable region.
@@ -872,16 +890,17 @@ impl Patcher {
         // writing the same dump at the pass rate
         let dumps = dump_stores();
         let mut dumps_done = 0u32;
-        // the writeback switch: read once, so a session cannot change sides halfway
+        // the re-patch: off in this build, read once so a session cannot change sides halfway. A variable left over
+        // from the earlier A/B is named in the log instead of silently selecting the other arm
         let writeback_value = std::env::var("FOREVER_WRITEBACK").ok();
         let writeback = writeback_enabled(writeback_value.as_deref());
-        if writeback {
-            crate::config::log_line("patcher: writeback=on (FOREVER_WRITEBACK=1)");
-        } else {
-            crate::config::log_line(
-                "patcher: writeback=off (test build, FOREVER_WRITEBACK=1 turns it on)",
-            );
+        if writeback_asked_for(writeback_value.as_deref()) {
+            crate::config::log_line("patcher: FOREVER_WRITEBACK ignored, this build never re-patches");
         }
+        crate::config::log_line(format!("patcher: writeback=off (test build {BUILD_TAG}, no re-patch)"));
+        // the one line a copied journal carries: the version alone cannot tell this build from the stable 1.4.12, so
+        // the tag here is what a screenshot (and the report made from it) can be sorted by
+        emit(Event::Log("Testbuild V3: writeback off (no re-patch)".into()));
         // the regions the login pass already looked at, and when they were scanned the last time
         let mut seen: Vec<(u64, u64)> = Vec::new();
         let mut last_full = Instant::now() - FULL_SCAN;
@@ -912,6 +931,7 @@ impl Patcher {
                 if !stores.is_empty() {
                     crate::config::session_log(&serde_json::json!({
                         "event": "closed",
+                        "build": BUILD_TAG,
                         "seconds": started.elapsed().as_secs(),
                         "stores": stores.len(),
                         "restores": restores,
@@ -939,21 +959,41 @@ impl Patcher {
                             alive.push(array);
                         }
                         State::Original => {
-                            // the store we patched holds Blizzard's key again: dump what it holds and what the image
-                            // copy holds before the re-patch overwrites the evidence (Experiment 1, report 11.5)
+                            // the store we patched no longer carries the server key: dump what it holds and what the
+                            // image copy holds before anything overwrites the evidence (Experiment 1, report 11.5)
                             if dumps && dumps_done < DUMP_LIMIT {
                                 dumps_done += 1;
                                 self.dump_rebuild(mem.as_ref(), array);
                             }
-                            // Test build: the client rebuilt the store after the login and the launcher leaves it as it
-                            // is. Read and noted, never written - the reported crash follows a write here by seconds
+                            // Test build: the client set the entry back after the login and the launcher leaves it as
+                            // it is. Read and noted, never written - the reported crash follows a write here by seconds
                             if !writeback {
                                 suppressed += 1;
                                 if said_reverted.insert(array) {
+                                    // is the address still the client's own table, or memory that only looks like one?
+                                    // `shipped=no` is the answer a re-patch would have to fear: the 32 bytes there are
+                                    // not the keys the client ships, so the block may be reused memory. The mapping is
+                                    // asked once per store, because `regions()` walks the whole address space
+                                    let shipped = self.shipped_at(mem.as_ref(), array);
+                                    let perm = mem
+                                        .regions()
+                                        .into_iter()
+                                        .find(|r| r.lo <= array && array < r.hi)
+                                        .map_or("gone", |r| r.perm);
                                     crate::config::log_line(format!(
-                                        "patcher: writeback off, store {array:#x} holds Blizzard's key again (t={}s), not re-patched",
-                                        started.elapsed().as_secs()
+                                        "patcher: writeback off, store {array:#x} no longer carries the server key \
+                                         (t={}s, perm={perm}, shipped={})",
+                                        started.elapsed().as_secs(),
+                                        yes_no(shipped == Some(true))
                                     ));
+                                    crate::config::session_log(&serde_json::json!({
+                                        "event": "store_reverted",
+                                        "build": BUILD_TAG,
+                                        "address": format!("{array:#x}"),
+                                        "perm": perm,
+                                        "shipped": shipped,
+                                        "seconds": started.elapsed().as_secs(),
+                                    }));
                                 }
                                 alive.push(array);
                                 continue;
@@ -1168,17 +1208,22 @@ mod tests {
 
     const BASE: u64 = 0x10_0000;
 
-    /// The test build only removes the re-patch: unset and `0` leave it off, `FOREVER_WRITEBACK=1` restores 1.4.12.
+    /// V3 removes the re-patch for good: no value of `FOREVER_WRITEBACK` brings it back, because a variable left over
+    /// from the earlier A/B did exactly that and made a test run look like a failure of the test.
     #[test]
-    fn writeback_switch_reads_the_environment_value() {
+    fn writeback_is_off_and_no_value_turns_it_on() {
         assert!(
             !WRITEBACK_DEFAULT,
             "the test build must not re-patch by default"
         );
         assert!(!writeback_enabled(None));
         assert!(!writeback_enabled(Some("0")));
-        assert!(writeback_enabled(Some("1")));
-        assert!(writeback_enabled(Some("yes")));
+        assert!(!writeback_enabled(Some("1")));
+        assert!(!writeback_enabled(Some("yes")));
+        // the variable is still noticed, so the log can say it was ignored
+        assert!(!writeback_asked_for(None));
+        assert!(!writeback_asked_for(Some("0")));
+        assert!(writeback_asked_for(Some("1")));
     }
 
     /// A fake client: byte `i` at `BASE + i`, and the regions it is made of.

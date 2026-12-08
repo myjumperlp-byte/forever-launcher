@@ -404,6 +404,13 @@ fn dump_stores() -> bool {
 /// megabyte size at the pass rate.
 const DUMP_LIMIT: u32 = 8;
 
+/// `FOREVER_NO_WRITEBACK=1`: the A/B arm that patches once and then leaves the client alone, so a start can be
+/// compared against one that keeps repairing a store the client rebuilds (report 11.6). Unset or `0` is the 1.4.12
+/// behaviour; the switch only ever removes writes, it never changes the first patch.
+fn writeback_enabled(value: Option<&str>) -> bool {
+    !matches!(value, Some(v) if v != "0")
+}
+
 /// `480` bytes as 30 lines of `0000  01 02 …  |................|`, for `store-dump.log`.
 fn hex_block(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 4);
@@ -857,6 +864,12 @@ impl Patcher {
         // writing the same dump at the pass rate
         let dumps = dump_stores();
         let mut dumps_done = 0u32;
+        // the A/B switch (`FOREVER_NO_WRITEBACK`): read once, so a session cannot change sides halfway
+        let no_writeback = std::env::var("FOREVER_NO_WRITEBACK").ok();
+        let writeback = writeback_enabled(no_writeback.as_deref());
+        if !writeback {
+            crate::config::log_line("patcher: writeback disabled (FOREVER_NO_WRITEBACK=1)");
+        }
         // the regions the login pass already looked at, and when they were scanned the last time
         let mut seen: Vec<(u64, u64)> = Vec::new();
         let mut last_full = Instant::now() - FULL_SCAN;
@@ -886,10 +899,18 @@ impl Patcher {
                         "seconds": started.elapsed().as_secs(),
                         "stores": stores.len(),
                         "restores": restores,
+                        "writeback": writeback,
                     }));
                 }
                 emit(Event::Closed);
                 return;
+            }
+            // A/B (`FOREVER_NO_WRITEBACK=1`): a session whose first patch is in writes nothing again - no re-read of
+            // the stores, no scan, no re-patch. Only the process is still watched, so the session line and the exit
+            // still reach the log.
+            if !writeback && patched_ms.is_some() {
+                std::thread::sleep(SCAN_PAUSE);
+                continue;
             }
             // the stores patched last are watched one by one: a store the client sets back is repaired in the same
             // pass, without reading the whole process again - a full scan every 50 ms for a whole session would cost
@@ -1123,6 +1144,15 @@ mod tests {
     use std::cell::{Cell, RefCell};
 
     const BASE: u64 = 0x10_0000;
+
+    /// The A/B switch only removes the re-patch: unset and `0` keep 1.4.12 behaviour, anything else turns it off.
+    #[test]
+    fn writeback_switch_reads_the_environment_value() {
+        assert!(writeback_enabled(None));
+        assert!(writeback_enabled(Some("0")));
+        assert!(!writeback_enabled(Some("1")));
+        assert!(!writeback_enabled(Some("yes")));
+    }
 
     /// A fake client: byte `i` at `BASE + i`, and the regions it is made of.
     struct Heap {

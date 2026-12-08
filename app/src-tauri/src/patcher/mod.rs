@@ -404,11 +404,19 @@ fn dump_stores() -> bool {
 /// megabyte size at the pass rate.
 const DUMP_LIMIT: u32 = 8;
 
-/// `FOREVER_NO_WRITEBACK=1`: the A/B arm that patches once and then leaves the client alone, so a start can be
-/// compared against one that keeps repairing a store the client rebuilds (report 11.6). Unset or `0` is the 1.4.12
-/// behaviour; the switch only ever removes writes, it never changes the first patch.
+/// What the test build does when `FOREVER_WRITEBACK` is unset: it patches before the login and then never writes into
+/// the client again. The reported crash follows the re-patch by a few seconds (report 11.6), so the re-patch is off
+/// unless it is asked for. The switch only ever removes writes; it never changes the first patch.
+const WRITEBACK_DEFAULT: bool = false;
+
+/// `FOREVER_WRITEBACK=1`: the 1.4.12 behaviour (repair a store the client rebuilds) for an A/B. Unset keeps
+/// `WRITEBACK_DEFAULT`, `0` turns it off explicitly, any other value turns it on.
 fn writeback_enabled(value: Option<&str>) -> bool {
-    !matches!(value, Some(v) if v != "0")
+    match value {
+        Some("0") => false,
+        Some(_) => true,
+        None => WRITEBACK_DEFAULT,
+    }
 }
 
 /// `480` bytes as 30 lines of `0000  01 02 …  |................|`, for `store-dump.log`.
@@ -864,16 +872,24 @@ impl Patcher {
         // writing the same dump at the pass rate
         let dumps = dump_stores();
         let mut dumps_done = 0u32;
-        // the A/B switch (`FOREVER_NO_WRITEBACK`): read once, so a session cannot change sides halfway
-        let no_writeback = std::env::var("FOREVER_NO_WRITEBACK").ok();
-        let writeback = writeback_enabled(no_writeback.as_deref());
-        if !writeback {
-            crate::config::log_line("patcher: writeback disabled (FOREVER_NO_WRITEBACK=1)");
+        // the writeback switch: read once, so a session cannot change sides halfway
+        let writeback_value = std::env::var("FOREVER_WRITEBACK").ok();
+        let writeback = writeback_enabled(writeback_value.as_deref());
+        if writeback {
+            crate::config::log_line("patcher: writeback=on (FOREVER_WRITEBACK=1)");
+        } else {
+            crate::config::log_line(
+                "patcher: writeback=off (test build, FOREVER_WRITEBACK=1 turns it on)",
+            );
         }
         // the regions the login pass already looked at, and when they were scanned the last time
         let mut seen: Vec<(u64, u64)> = Vec::new();
         let mut last_full = Instant::now() - FULL_SCAN;
         let mut restores = 0u32;
+        // writes the test build did not make: a store the client set back after the first patch, counted per pass so
+        // a session says how often the re-patch would have run. The line itself is written once per store
+        let mut suppressed = 0u32;
+        let mut said_reverted: HashSet<u64> = HashSet::new();
         // the first patch of this session, for the summary line the UI shows when the game closes
         let mut patched_ms: Option<u64> = None;
         // the wait the key has to be in place for, and the budget the patch may use: one line per start, so a slow
@@ -900,17 +916,11 @@ impl Patcher {
                         "stores": stores.len(),
                         "restores": restores,
                         "writeback": writeback,
+                        "writeback_suppressed": suppressed,
                     }));
                 }
                 emit(Event::Closed);
                 return;
-            }
-            // A/B (`FOREVER_NO_WRITEBACK=1`): a session whose first patch is in writes nothing again - no re-read of
-            // the stores, no scan, no re-patch. Only the process is still watched, so the session line and the exit
-            // still reach the log.
-            if !writeback && patched_ms.is_some() {
-                std::thread::sleep(SCAN_PAUSE);
-                continue;
             }
             // the stores patched last are watched one by one: a store the client sets back is repaired in the same
             // pass, without reading the whole process again - a full scan every 50 ms for a whole session would cost
@@ -934,6 +944,19 @@ impl Patcher {
                             if dumps && dumps_done < DUMP_LIMIT {
                                 dumps_done += 1;
                                 self.dump_rebuild(mem.as_ref(), array);
+                            }
+                            // Test build: the client rebuilt the store after the login and the launcher leaves it as it
+                            // is. Read and noted, never written - the reported crash follows a write here by seconds
+                            if !writeback {
+                                suppressed += 1;
+                                if said_reverted.insert(array) {
+                                    crate::config::log_line(format!(
+                                        "patcher: writeback off, store {array:#x} holds Blizzard's key again (t={}s), not re-patched",
+                                        started.elapsed().as_secs()
+                                    ));
+                                }
+                                alive.push(array);
+                                continue;
                             }
                             match self
                                 .patch(mem.as_ref(), array, PatchMode::SuspendPerWrite, Instant::now() + PATCH_BUDGET)
@@ -1145,13 +1168,17 @@ mod tests {
 
     const BASE: u64 = 0x10_0000;
 
-    /// The A/B switch only removes the re-patch: unset and `0` keep 1.4.12 behaviour, anything else turns it off.
+    /// The test build only removes the re-patch: unset and `0` leave it off, `FOREVER_WRITEBACK=1` restores 1.4.12.
     #[test]
     fn writeback_switch_reads_the_environment_value() {
-        assert!(writeback_enabled(None));
-        assert!(writeback_enabled(Some("0")));
-        assert!(!writeback_enabled(Some("1")));
-        assert!(!writeback_enabled(Some("yes")));
+        assert!(
+            !WRITEBACK_DEFAULT,
+            "the test build must not re-patch by default"
+        );
+        assert!(!writeback_enabled(None));
+        assert!(!writeback_enabled(Some("0")));
+        assert!(writeback_enabled(Some("1")));
+        assert!(writeback_enabled(Some("yes")));
     }
 
     /// A fake client: byte `i` at `BASE + i`, and the regions it is made of.

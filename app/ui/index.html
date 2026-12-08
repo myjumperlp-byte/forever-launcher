@@ -37,6 +37,18 @@
     </div>
   </header>
 
+  <!-- the client's Cache folder: offered once, deleted only after the player confirms -->
+  <div class="banner" id="cache-notice" hidden>
+    <div>
+      <strong data-i18n="cacheTitle">Client cache</strong>
+      <p id="cache-detail"></p>
+    </div>
+    <div class="row">
+      <button class="btn light small" id="cache-clear" data-i18n="cacheClear">Clear cache</button>
+      <button class="btn light small" id="cache-later" data-i18n="cacheLater">Later</button>
+    </div>
+  </div>
+
   <!-- PC preparation needed (hosts / certificate) -->
   <div class="banner" id="setup-notice" hidden>
     <div>
@@ -70,6 +82,7 @@
           <label><span data-i18n="password">Password</span><input id="password" type="password" required autocomplete="current-password"></label>
           <p class="error" id="login-error" hidden></p>
           <button class="btn primary big" type="submit" id="login-btn" data-i18n="loginButton">Log in</button>
+          <button class="btn light small" type="button" id="retry-startup" data-i18n="retryStartup" hidden>Try again</button>
         </form>
         <p class="muted small" id="signup" hidden><span data-i18n="noAccount">No account?</span> <a href="#" id="signup-link" data-i18n="createAccount">Create one</a></p>
       </div>

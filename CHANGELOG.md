@@ -3,6 +3,25 @@
 Neueste Version oben. Die Release-Notes je Version stehen auf der GitHub-Release-Seite. Die ausführliche Analyse
 der Abstürze 1.4.0–1.4.8 enthält Kontodaten und wird nicht mit diesem Repository verteilt.
 
+## 1.4.12 — 2026-12-08
+
+Sauberer Start auf einem frischen PC, kein leeres Fenster, und der Client-Cache nur auf Bestätigung.
+
+- **Das CA-Zertifikat wird vor der Zertifikatsprüfung installiert** (`system::ensure_ca` in `start()`, vor
+  `ca::preflight`). Bisher prüfte der TLS-Handshake gegen einen Store, in dem das Zertifikat auf einem frischen PC
+  noch nicht lag — der Start scheiterte, bevor er das Spiel erreichte.
+- **Ein bald ablaufendes Zertifikat blockiert den Start nicht mehr.** `preflight` gibt die Resttage zurück,
+  `expiry_is_warning` (< 30 Tage) macht daraus einen Hinweis im Schritt-Feld; der Client akzeptiert das Zertifikat
+  weiterhin.
+- **Ein Start, der den nativen Zustand nicht lesen kann, zeigt die Login-Ansicht** mit Grund und „Erneut versuchen“
+  statt eines leeren Fensters. Neu: `app/ui/tests/startup.test.cjs` (`node --test`) prüft Startfehler, Retry,
+  angemeldet/abgemeldet und den Cache-Flow ohne Browser.
+- **Client-Cache: Angebot, keine Automatik.** Ist `<Client-Ordner>/Cache` vorhanden (der Ordner mit `WTF` und
+  `Interface`, also `_forever_`), zeigt der Launcher eine Leiste mit der Dateizahl; gelöscht wird erst nach
+  `dialog.confirm`, und nur einmal pro Client-Ordner (Merkdatei `cache-cleared.json` mit `game_dir` und
+  Zeitstempel). „Später“ schreibt nichts. Gelöscht wird ausschließlich dieser `Cache` (kein Symlink, kein `WTF`,
+  kein `Interface`); Fehler landen als `cache: not cleared` im Log und brechen keinen Start ab.
+
 ## 1.4.11 — 2026-12-06
 
 Nicht schreibbare Stores sind im Report als „gefunden, nicht geschrieben“ sichtbar.

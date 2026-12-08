@@ -174,8 +174,9 @@ enum TlsError {
 /// name (SAN) and the validity period, and the socket is closed afterwards without a single byte of the Battle.net
 /// protocol being sent (the server would see that as a broken connection). A certificate the client cannot accept is
 /// reported here, with a readable reason, instead of ending in its "Security" crash or a login that never completes.
-/// Returns Err with that reason; what was checked goes to launcher.log.
-pub async fn preflight(server: &Server) -> Result<(), String> {
+/// Returns Err with that reason; what was checked goes to launcher.log. `Ok(days)` are the days the certificate has
+/// left (`None` when the server sent no certificate to read), so the caller can warn instead of refusing the start.
+pub async fn preflight(server: &Server) -> Result<Option<i64>, String> {
     let peer = match handshake(server).await {
         Ok(peer) => peer,
         Err(TlsError::Connect(text)) => return Err(tf("network_error", &[&text])),
@@ -197,11 +198,15 @@ pub async fn preflight(server: &Server) -> Result<(), String> {
         sha1_hex(),
         days.map_or_else(|| "unknown".to_string(), |d| d.to_string())
     ));
-    // a certificate that runs out in a month is renewed before it takes the login down, not after
-    match days {
-        Some(days) if days < 30 => Err(tf("cert_expiring", &[&days])),
-        _ => Ok(()),
-    }
+    Ok(days)
+}
+
+/// Days before a certificate needs renewing. It is renewed before it takes the login down, not after - but the
+/// client still accepts it, so this is a warning for the player, never a reason to refuse a start.
+pub const CERT_WARN_DAYS: i64 = 30;
+
+pub fn expiry_is_warning(days: i64) -> bool {
+    days < CERT_WARN_DAYS
 }
 
 /// The handshake and the certificate it verified (`notAfter` of the peer, None when the server sent none).
@@ -264,7 +269,7 @@ async fn handshake(server: &Server) -> Result<Option<(i64, String)>, TlsError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ca_url, days_from_civil, not_after};
+    use super::{ca_url, days_from_civil, expiry_is_warning, not_after};
 
     #[test]
     fn fetches_the_ca_over_https_only() {
@@ -277,6 +282,16 @@ mod tests {
         assert!(ca_url("").is_none());
         assert!(ca_url("https://user@example.com").is_none());
         assert!(ca_url("https://example.com/redirect/").is_some());
+    }
+
+    #[test]
+    fn warns_before_the_certificate_runs_out_without_refusing_the_start() {
+        // a month is the line: below it the player gets the hint, at it the certificate is still fine
+        assert!(expiry_is_warning(29));
+        assert!(expiry_is_warning(0));
+        assert!(expiry_is_warning(-1));
+        assert!(!expiry_is_warning(30));
+        assert!(!expiry_is_warning(31));
     }
 
     #[test]

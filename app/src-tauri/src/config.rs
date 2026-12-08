@@ -135,6 +135,120 @@ pub fn config_dir() -> PathBuf {
     dirs::config_dir().unwrap_or_else(home).join("forever-launcher-app")
 }
 
+/// The client's cache folder: inside the client folder, next to `WTF` and `Interface`. On every install this
+/// launcher starts, the resolved game folder *is* that client folder - `write_wtf` writes `game_dir/WTF` for the
+/// same reason - so the cache is `game_dir/Cache` and never a `Cache` beside the channel folder.
+///
+/// Clearing it is a support step, not maintenance: the client rebuilds it, and clearing it at every start costs the
+/// player the indexed data each time. So the launcher only *offers* it, deletes it after the player confirmed, and
+/// remembers in `cache-cleared.json` that this client folder had its cache cleared once.
+pub fn cache_dir_of(game_dir: &Path) -> PathBuf {
+    game_dir.join(CACHE_DIR)
+}
+
+pub const CACHE_DIR: &str = "Cache";
+const CACHE_CLEARED_FILE: &str = "cache-cleared.json";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CacheCleared {
+    /// The client folder the cleared cache belonged to.
+    pub game_dir: String,
+    pub at: u64,
+}
+
+/// What `get_state` offers the UI: how many files the cache holds. An object, not the bare number, so an empty
+/// cache (`0`) is still an offer and not "nothing to do".
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheOffer {
+    pub entries: usize,
+}
+
+/// True when this client folder has had no cache clearing yet. A missing or unreadable marker counts as "not
+/// cleared": the offer is only a question, so a wrong `true` costs one confirmation while a wrong `false` would
+/// hide the step forever.
+pub fn should_offer_cache(marker: Option<&str>, game_dir: &Path) -> bool {
+    match marker.and_then(|text| serde_json::from_str::<CacheCleared>(text).ok()) {
+        Some(done) => normalize(Path::new(&done.game_dir)) != normalize(game_dir),
+        None => true,
+    }
+}
+
+fn normalize(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub fn cache_marker() -> Option<String> {
+    std::fs::read_to_string(config_dir().join(CACHE_CLEARED_FILE)).ok()
+}
+
+/// `Cache` in `game_dir`: a real directory, exactly that name, exactly that parent, never a symlink. A symlink would
+/// make the delete follow it out of the game folder.
+pub fn is_cache_dir(dir: &Path, game_dir: &Path) -> bool {
+    dir.file_name().map(|n| n == CACHE_DIR).unwrap_or(false)
+        && dir.parent() == Some(game_dir)
+        && std::fs::symlink_metadata(dir)
+            .map(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false)
+}
+
+fn count_files(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => count_files(&e.path()),
+            _ => 1,
+        })
+        .sum()
+}
+
+/// The offer for the UI, if this install has a cache that was not cleared yet.
+pub fn cache_offer(settings: &Settings) -> Option<CacheOffer> {
+    let game = settings.resolved_game_dir();
+    if !should_offer_cache(cache_marker().as_deref(), &game) {
+        return None;
+    }
+    let dir = cache_dir_of(&game);
+    if !is_cache_dir(&dir, &game) {
+        return None;
+    }
+    Some(CacheOffer { entries: count_files(&dir) })
+}
+
+/// Deletes `<game dir>/Cache` and records it - only when no marker for this client folder exists yet.
+/// `Ok(None)` means it was cleared before for this folder. An error leaves the client's files alone.
+pub fn clear_cache_once(settings: &Settings) -> Result<Option<usize>, String> {
+    clear_cache_once_in(&config_dir(), settings)
+}
+
+pub fn clear_cache_once_in(config: &Path, settings: &Settings) -> Result<Option<usize>, String> {
+    let game = settings.resolved_game_dir();
+    let marker = std::fs::read_to_string(config.join(CACHE_CLEARED_FILE)).ok();
+    if !should_offer_cache(marker.as_deref(), &game) {
+        return Ok(None);
+    }
+    let dir = cache_dir_of(&game);
+    if !is_cache_dir(&dir, &game) {
+        return Err(format!("no Cache folder in {}", game.display()));
+    }
+    let entries = count_files(&dir);
+    // a read-only file stops `remove_dir_all` on Windows (a copied install can carry the attribute): the same
+    // treatment `game::write_wtf` gives WTF
+    let _ = crate::game::make_writable(&dir);
+    std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let done = CacheCleared {
+        game_dir: game.to_string_lossy().into_owned(),
+        at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    };
+    write_private(&config.join(CACHE_CLEARED_FILE), &serde_json::to_vec(&done).unwrap())
+        .map_err(|e| e.to_string())?;
+    Ok(Some(entries))
+}
+
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
@@ -644,6 +758,99 @@ pub fn installed_languages(game_dir: &Path) -> Languages {
 /// Language installed with the client in that folder (to preselect it).
 pub fn installed_locale(game_dir: &Path) -> Option<String> {
     installed_languages(game_dir).text_locale("")
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    /// An install root with the channel folder next to where `Cache` lives - the layout of a real install.
+    fn install(name: &str) -> (PathBuf, Settings) {
+        let root = std::env::temp_dir().join(format!("forever-launcher-cache-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let game = root.join(LIVE_DIR);
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("Wow.exe"), b"MZ").unwrap();
+        let settings = Settings {
+            game_dir: game.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        (root, settings)
+    }
+
+    #[test]
+    fn the_marker_decides_whether_the_cache_is_offered() {
+        let same = r#"{"game_dir":"/games/WoWF/_forever_","at":1}"#;
+        let client = Path::new("/games/WoWF/_forever_");
+        // nothing cleared yet: offer it
+        assert!(should_offer_cache(None, client));
+        // cleared for this client folder: never ask again
+        assert!(!should_offer_cache(Some(same), client));
+        // another client folder: exactly one offer for it
+        assert!(should_offer_cache(Some(same), Path::new("/games/WoW2/_forever_")));
+        // an unreadable marker must not hide the step forever
+        assert!(should_offer_cache(Some("not json"), client));
+    }
+
+    #[test]
+    fn only_the_cache_inside_the_client_folder_is_accepted() {
+        let (root, settings) = install("layout");
+        let game = Path::new(&settings.game_dir).to_path_buf();
+        std::fs::create_dir_all(game.join(CACHE_DIR)).unwrap();
+        assert!(is_cache_dir(&game.join(CACHE_DIR), &game));
+        // the real layout: Cache is inside _forever_, next to WTF - a Cache beside it is not the client's cache
+        std::fs::create_dir_all(root.join(CACHE_DIR)).unwrap();
+        assert!(!is_cache_dir(&root.join(CACHE_DIR), &game));
+        // WTF holds the keybinds and the settings: never a delete target
+        assert!(!is_cache_dir(&game.join("WTF"), &game));
+        // a folder *inside* the cache is not the cache
+        assert!(!is_cache_dir(&game.join(CACHE_DIR).join("Data"), &game));
+        #[cfg(unix)]
+        {
+            // the same path, now a symlink to a folder outside the client folder: never a delete target
+            std::fs::create_dir_all(root.join("real")).unwrap();
+            std::fs::remove_dir_all(game.join(CACHE_DIR)).unwrap();
+            std::os::unix::fs::symlink(root.join("real"), game.join(CACHE_DIR)).unwrap();
+            assert!(!is_cache_dir(&game.join(CACHE_DIR), &game));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_cache_is_cleared_once_per_client_folder() {
+        let (root, settings) = install("once");
+        let game = Path::new(&settings.game_dir).to_path_buf();
+        std::fs::create_dir_all(game.join(CACHE_DIR).join("Data")).unwrap();
+        std::fs::write(game.join(CACHE_DIR).join("Data").join("a.bin"), b"a").unwrap();
+        std::fs::write(game.join(CACHE_DIR).join("b.bin"), b"b").unwrap();
+        let config = root.join("config");
+        // the files the player confirmed are gone, and the count is what the toast reports
+        assert_eq!(clear_cache_once_in(&config, &settings).unwrap(), Some(2));
+        assert!(!game.join(CACHE_DIR).exists());
+        let marker = std::fs::read_to_string(config.join("cache-cleared.json")).unwrap();
+        assert!(marker.contains("game_dir"), "marker names the folder: {marker}");
+        assert!(!should_offer_cache(Some(&marker), &game));
+        // the same confirmation a second time does nothing
+        assert_eq!(clear_cache_once_in(&config, &settings).unwrap(), None);
+        // no Cache folder: an error, never a silent success
+        let (empty, empty_settings) = install("empty");
+        assert!(clear_cache_once_in(&empty.join("config"), &empty_settings).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&empty).unwrap();
+    }
+
+    #[test]
+    fn a_cache_beside_the_client_folder_is_never_deleted() {
+        let (root, settings) = install("beside");
+        std::fs::create_dir_all(root.join(CACHE_DIR)).unwrap();
+        std::fs::write(root.join(CACHE_DIR).join("keep.bin"), b"keep").unwrap();
+        let config = root.join("config");
+        // the old, wrong assumption (Cache next to _forever_) must not delete anything there
+        assert!(clear_cache_once_in(&config, &settings).is_err());
+        assert!(root.join(CACHE_DIR).join("keep.bin").is_file(), "the wrong folder stays untouched");
+        assert!(!config.join("cache-cleared.json").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
 
 #[cfg(test)]

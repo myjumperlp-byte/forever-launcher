@@ -416,6 +416,55 @@ function t(key, vars = {}) {
   return text.replace(/\{(\w+)\}/g, (_, name) => vars[name] ?? '');
 }
 
+// 1.4.12: a start that cannot read the native state, and the client cache offer (cleared only after a confirmation).
+Object.assign(TEXTS.fr, {
+  startupFailed: 'Le launcher n\'a pas pu lire son état ({e}). Réessaie.',
+  retryStartup: 'Réessayer',
+  cacheTitle: 'Cache du client',
+  cacheText: 'Le cache du client contient {entries} fichiers. Le client le reconstruit au prochain démarrage.',
+  cacheClear: 'Vider le cache',
+  cacheLater: 'Plus tard',
+  cacheConfirm: 'Supprimer le cache du client maintenant ? Le client le reconstruit au prochain démarrage. Les raccourcis et réglages sont conservés.',
+  cacheCleared: 'Cache vidé ({entries} fichiers).',
+  cacheFailed: 'Le cache n\'a pas pu être vidé : {e}',
+});
+
+Object.assign(TEXTS.en, {
+  startupFailed: 'The launcher could not read its state ({e}). Please try again.',
+  retryStartup: 'Try again',
+  cacheTitle: 'Client cache',
+  cacheText: 'The client\u2019s cache holds {entries} files. The client rebuilds it on the next start.',
+  cacheClear: 'Clear cache',
+  cacheLater: 'Later',
+  cacheConfirm: 'Delete the client\u2019s cache now? The client rebuilds it on the next start. Keybinds and settings are kept.',
+  cacheCleared: 'Cache cleared ({entries} files).',
+  cacheFailed: 'The cache could not be cleared: {e}',
+});
+
+Object.assign(TEXTS.es, {
+  startupFailed: 'El launcher no pudo leer su estado ({e}). Inténtalo de nuevo.',
+  retryStartup: 'Reintentar',
+  cacheTitle: 'Caché del cliente',
+  cacheText: 'La caché del cliente contiene {entries} archivos. El cliente la reconstruye en el próximo inicio.',
+  cacheClear: 'Borrar caché',
+  cacheLater: 'Más tarde',
+  cacheConfirm: '¿Borrar ahora la caché del cliente? El cliente la reconstruye en el próximo inicio. Los atajos y ajustes se conservan.',
+  cacheCleared: 'Caché borrada ({entries} archivos).',
+  cacheFailed: 'No se pudo borrar la caché: {e}',
+});
+
+Object.assign(TEXTS.pt, {
+  startupFailed: 'O launcher não conseguiu ler o estado ({e}). Tente novamente.',
+  retryStartup: 'Tentar novamente',
+  cacheTitle: 'Cache do cliente',
+  cacheText: 'O cache do cliente tem {entries} arquivos. O cliente o recria no próximo início.',
+  cacheClear: 'Limpar cache',
+  cacheLater: 'Depois',
+  cacheConfirm: 'Excluir agora o cache do cliente? O cliente o recria no próximo início. Atalhos e configurações são mantidos.',
+  cacheCleared: 'Cache limpo ({entries} arquivos).',
+  cacheFailed: 'Não foi possível limpar o cache: {e}',
+});
+
 function applyLanguage(code) {
   lang = code;
   document.documentElement.lang = code;

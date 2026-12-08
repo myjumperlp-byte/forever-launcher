@@ -57,6 +57,8 @@ struct Snapshot {
     playing: bool,
     /// The client build and the one the realm runs, when they differ: shown above the Play button, not enforced.
     build_mismatch: Option<BuildMismatch>,
+    /// The client's Cache folder, offered once for clearing (the player confirms first, see `clear_client_cache`).
+    cache_offer: Option<config::CacheOffer>,
 }
 
 #[derive(Clone, Serialize)]
@@ -117,6 +119,7 @@ fn get_state(state: State<AppState>) -> Snapshot {
         build_mismatch: settings
             .client_build_mismatch(&realm::accepted())
             .map(|(installed, expected)| BuildMismatch { installed, expected }),
+        cache_offer: config::cache_offer(&settings),
         settings,
     }
 }
@@ -134,6 +137,29 @@ fn save_settings(state: State<AppState>, settings: Settings) -> Result<(), Strin
     settings.save().map_err(|e| e.to_string())?;
     *state.settings.lock().unwrap() = settings;
     Ok(())
+}
+
+/// Clears the client's `Cache` folder - only after the player confirmed it in the UI, and only once per install
+/// root (see `config::clear_cache_once`). Never called at start: a clear at every start would cost the player the
+/// client's indexed data each time.
+#[tauri::command]
+fn clear_client_cache(state: State<AppState>) -> Result<Option<usize>, String> {
+    let settings = state.settings.lock().unwrap().clone();
+    match config::clear_cache_once(&settings) {
+        Ok(Some(entries)) => {
+            log_line(format!("cache: cleared ({entries} entries)"));
+            Ok(Some(entries))
+        }
+        Ok(None) => {
+            log_line("cache: already cleared for this folder");
+            Ok(None)
+        }
+        Err(e) => {
+            // a failure here is a warning for the player, never a reason a start would not happen
+            log_line(format!("cache: not cleared ({e})"));
+            Err(e)
+        }
+    }
 }
 
 /// Language of the messages sent by the Rust side (the UI resolves "system language" itself).
@@ -318,9 +344,25 @@ async fn start(app: &AppHandle, settings: Settings) -> Result<(), String> {
     emit(app, "step", t("step_connecting"));
     // the server may have regenerated its certificates since this launcher was built
     ca::refresh(&settings.server).await;
+    // The CA has to be in place *before* the check below: the handshake verifies against the store the CA is
+    // installed into, and a fresh PC has it in neither. Installing first is what turns a start that fails before
+    // it ever reached the game into one prompt (report 1.4.11, B1).
+    let ca_settings = settings.clone();
+    let renewed = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+        let renewed = system::ensure_ca(&ca_settings)?;
+        log_line(if renewed { "ca: trust renewed" } else { "ca: already trusted" });
+        Ok(renewed)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     // the certificate the client will see is checked here (chain, name, expiry), before the client is started
     emit(app, "step", t("step_tls"));
-    ca::preflight(&settings.server).await?;
+    if let Some(days) = ca::preflight(&settings.server).await? {
+        // the client still accepts it: a certificate that runs out soon is renewed in time, not a refusal
+        if ca::expiry_is_warning(days) {
+            emit(app, "warn", tf("cert_expiring", &[&days]));
+        }
+    }
     let api = api::Api::new(&settings.server).await?;
     let login = match api.launcher_login(&session.token).await {
         Err(e) if e == "expired" => {
@@ -332,7 +374,7 @@ async fn start(app: &AppHandle, settings: Settings) -> Result<(), String> {
 
     emit(app, "step", t("step_preparing"));
     let s = settings.clone();
-    let renewed = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
         // the game account the login answer names. Guessing "WoW1" when the server lists none only turned that into
         // a disconnect after the realm, so a missing account is an error the player can act on instead
         let account = login
@@ -349,15 +391,12 @@ async fn start(app: &AppHandle, settings: Settings) -> Result<(), String> {
         log_line(format!("play: portal {portal}, game account {account}, ticket {} characters", login.login_ticket.len()));
         game::write_wtf(&s)?;
         log_line("wtf: portal set in Config.wtf and ForeverLauncher.wtf");
-        // the game client only gets through if this computer trusts the CA the server uses right now
-        let renewed = system::ensure_ca(&s)?;
-        log_line(if renewed { "ca: trust renewed" } else { "ca: already trusted" });
         #[cfg(not(target_os = "macos"))]
         game::write_launch_options(&s, &portal, &login.login_ticket, &account)?;
         #[cfg(target_os = "macos")]
         macos::write_launch_options(&portal, &login.login_ticket, &account)?;
         log_line("launch options: written and read back");
-        Ok(renewed)
+        Ok(())
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -628,7 +667,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_state, save_settings, set_language, detect_locale, resolve_game_dir, login, logout, server_status, news, checks, repair, play,
-            check_update, install_update, relaunch, check_client, cleanup_wine, reset_prefix
+            check_update, install_update, relaunch, check_client, cleanup_wine, reset_prefix, clear_client_cache
         ])
         .build(tauri::generate_context!())
         .expect("error while running Forever Launcher");

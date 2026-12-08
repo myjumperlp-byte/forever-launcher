@@ -83,6 +83,8 @@ async function refresh() {
     $('account-email').textContent = state.email;
     $('avatar').textContent = state.email[0].toUpperCase();
   }
+  // after setLanguage: the cache text carries the count, so it is written here in the player's language
+  renderCacheOffer();
   updatePlayButton();
 }
 
@@ -133,7 +135,7 @@ async function refreshChecks() {
     $('setup-notice').hidden = !blocking;
     $('setup-detail').textContent = [!c.hosts && c.hostsDetail, needsCert && c.certificateDetail]
       .filter(Boolean).join(' · ');
-    layoutUpdateNotice();
+    layoutBanners();
     return c;
   } catch (e) {
     log(t('checks', { e }));
@@ -469,8 +471,14 @@ async function refreshNews() {
 // asked once per start; the banner updates in place, the download page is the fallback
 let updateUrl = '';
 
-function layoutUpdateNotice() {
-  $('update-notice').classList.toggle('pushed', !$('setup-notice').hidden);
+// The banners are fixed at the same place: each one below every banner that is shown above it (cache offer,
+// PC setup, then the update notice).
+function layoutBanners() {
+  const cache = !$('cache-notice').hidden;
+  const setup = !$('setup-notice').hidden;
+  $('setup-notice').classList.toggle('pushed', cache);
+  $('update-notice').classList.toggle('pushed', cache || setup);
+  $('update-notice').classList.toggle('pushed2', cache && setup);
 }
 
 async function checkUpdate() {
@@ -480,7 +488,7 @@ async function checkUpdate() {
     updateUrl = u.url;
     $('update-detail').textContent = t('updateDetail', { latest: u.latest, current: u.current });
     $('update-notice').hidden = false;
-    layoutUpdateNotice();
+    layoutBanners();
   } catch (e) {
     console.debug('update:', e);
   }
@@ -507,8 +515,48 @@ $('update-download').addEventListener('click', async (ev) => {
 
 $('update-dismiss').addEventListener('click', () => ($('update-notice').hidden = true));
 
+// ------------------------------------------------------------------------------------------------ client cache
+// The client's Cache folder is offered once: this side only deletes it after the player confirmed in the dialog,
+// and the Rust side remembers that confirmation per install root (see config::clear_cache_once). "Later" writes
+// nothing, so the offer is back on the next start.
+let cacheDismissed = false;
+function renderCacheOffer() {
+  const offer = state && state.cacheOffer;
+  $('cache-notice').hidden = !offer || cacheDismissed;
+  if (offer) $('cache-detail').textContent = t('cacheText', { entries: offer.entries });
+  layoutBanners();
+}
+
+$('cache-later').addEventListener('click', () => {
+  cacheDismissed = true;
+  $('cache-notice').hidden = true;
+  layoutBanners();
+});
+
+$('cache-clear').addEventListener('click', async () => {
+  const btn = $('cache-clear');
+  try {
+    const confirmed = await window.__TAURI__.dialog.confirm(t('cacheConfirm'), {
+      title: t('cacheTitle'),
+      kind: 'warning',
+    });
+    if (!confirmed) return;
+    btn.disabled = true;
+    const entries = await invoke('clear_client_cache');
+    $('cache-notice').hidden = true;
+    layoutBanners();
+    if (entries) toast(t('cacheCleared', { entries }));
+  } catch (e) {
+    toast(t('cacheFailed', { e }));
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 // ------------------------------------------------------------------------------------------------ start
-(async () => {
+// one status poll per window, also when the retry runs the start a second time
+let statusTimer = 0;
+async function boot() {
   // the builds the realm accepts are read from the launcher repository first, so the client notice above the
   // Play button compares against the build the server really runs and not against the one this build shipped with
   try {
@@ -521,8 +569,31 @@ $('update-dismiss').addEventListener('click', () => ($('update-notice').hidden =
   refreshNews();
   checkUpdate();
   if (state.email) refreshChecks();
-  setInterval(refreshStatus, 20000);
-})();
+  if (!statusTimer) statusTimer = setInterval(refreshStatus, 20000);
+  // a start that failed before and worked on the retry: the reason and the button go away
+  $('retry-startup').hidden = true;
+  $('login-error').hidden = true;
+  $('login-error').textContent = '';
+}
+
+// A start that cannot read the native state must not leave an empty window (#view-login is hidden in the HTML):
+// the login view comes back with the reason and a button that runs the same start again.
+function startupFailed(e) {
+  console.error('startup:', e);
+  $('view-play').hidden = true;
+  $('view-login').hidden = false;
+  const err = $('login-error');
+  err.textContent = t('startupFailed', { e });
+  err.hidden = false;
+  $('retry-startup').hidden = false;
+}
+
+$('retry-startup').addEventListener('click', () => {
+  $('retry-startup').hidden = true;
+  boot().catch(startupFailed);
+});
+
+boot().catch(startupFailed);
 
 // Battle.net can update or replace the client while the launcher stays open: read the folder and the build
 // again whenever the window comes back to the front, so an outdated build or a momentarily missing game app

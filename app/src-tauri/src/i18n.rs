@@ -134,6 +134,8 @@ const MESSAGES: &[(&str, Texts)] = &[
     ("key_restored", ["clé du serveur remise en place", "server key put back", "clave del servidor restablecida", "chave do servidor restaurada"]),
     ("key_write_error", ["écriture de la clé : {}", "writing the key: {}", "escribiendo la clave: {}", "gravando a chave: {}"]),
     ("key_store_freed", ["magasin de clés libéré, nouvelle recherche à la prochaine connexion", "key store freed, searching again at the next login", "almacén de claves liberado, nueva búsqueda en el próximo inicio de sesión", "repositório de chaves liberado, nova busca no próximo login"]),
+    ("key_write_closed", ["fenêtre d'écriture fermée, accès en écriture libéré", "write window closed, write access released", "ventana de escritura cerrada, acceso de escritura liberado", "janela de escrita fechada, acesso de escrita liberado"]),
+    ("key_store_late", ["magasin de clés trouvé après la fenêtre d'écriture, non écrit : {}", "key store found after the write window, not written: {}", "almacén de claves encontrado tras la ventana de escritura, sin escribir: {}", "repositório de chaves encontrado após a janela de escrita, não gravado: {}"]),
     ("game_process", ["processus du jeu : PID {}", "game process: PID {}", "proceso del juego: PID {}", "processo do jogo: PID {}"]),
     ("key_written", ["clé du serveur écrite (groupe {})", "server key written (group {})", "clave del servidor escrita (grupo {})", "chave do servidor gravada (grupo {})"]),
     ("key_write_retry", ["écriture de la clé : {}, nouvel essai", "writing the key: {}, retrying", "escribiendo la clave: {}, reintentando", "gravando a chave: {}, tentando de novo"]),

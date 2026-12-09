@@ -194,6 +194,10 @@ pub trait Memory {
     fn regions(&self) -> Vec<Region>;
     fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>>;
     fn write(&self, addr: u64, data: &[u8]) -> bool;
+    /// Gives up the right to write for the rest of the session. Windows closes the handle that carries
+    /// `PROCESS_VM_WRITE` and opens a read-only one; a platform with no long-lived handle has nothing to do. The
+    /// watcher calls this once the login window is over, so no later write can reach the running client.
+    fn close_write(&mut self) {}
     fn alive(&self) -> bool;
     fn pid(&self) -> u32;
 }
@@ -413,7 +417,7 @@ const WRITEBACK_DEFAULT: bool = false;
 
 /// The build tag `launcher.log` and `session.log` carry: `v1.4.12` is the stable build and every test build alike, so
 /// the tag is the only thing a copied log (or a screenshot) can be sorted by.
-const BUILD_TAG: &str = "test3";
+const BUILD_TAG: &str = "test4";
 
 /// The re-patch of a store the client sets back after the login. No value turns it on: the switch only ever removes
 /// writes, and this build removed them for good.
@@ -897,10 +901,16 @@ impl Patcher {
         if writeback_asked_for(writeback_value.as_deref()) {
             crate::config::log_line("patcher: FOREVER_WRITEBACK ignored, this build never re-patches");
         }
-        crate::config::log_line(format!("patcher: writeback=off (test build {BUILD_TAG}, no re-patch)"));
+        crate::config::log_line(format!(
+            "patcher: writeback=off, write window closes with the first patch (test build {BUILD_TAG})"
+        ));
         // the one line a copied journal carries: the version alone cannot tell this build from the stable 1.4.12, so
         // the tag here is what a screenshot (and the report made from it) can be sorted by
-        emit(Event::Log("Testbuild V3: writeback off (no re-patch)".into()));
+        emit(Event::Log("Testbuild V4: no write after the first patch".into()));
+        // the login window: open until the first verified patch, then closed for good. `said_late` keeps a store the
+        // client builds after it from writing the same line every pass
+        let mut write_open = true;
+        let mut said_late: HashSet<u64> = HashSet::new();
         // the regions the login pass already looked at, and when they were scanned the last time
         let mut seen: Vec<(u64, u64)> = Vec::new();
         let mut last_full = Instant::now() - FULL_SCAN;
@@ -921,6 +931,9 @@ impl Patcher {
             if !mem.alive() {
                 if let Some(other) = switch(mem.as_ref()) {
                     mem = other;
+                    if !write_open {
+                        mem.close_write();
+                    }
                     continue;
                 }
                 // the session line the UI logs ("patched in X ms, Y restores, closed after Z s")
@@ -966,8 +979,9 @@ impl Patcher {
                                 self.dump_rebuild(mem.as_ref(), array);
                             }
                             // Test build: the client set the entry back after the login and the launcher leaves it as
-                            // it is. Read and noted, never written - the reported crash follows a write here by seconds
-                            if !writeback {
+                            // it is. Read and noted, never written - the reported crash follows a write here by
+                            // seconds - and after the write window closed a write is refused no matter what
+                            if !writeback || !write_open {
                                 suppressed += 1;
                                 if said_reverted.insert(array) {
                                     // is the address still the client's own table, or memory that only looks like one?
@@ -1035,6 +1049,9 @@ impl Patcher {
                 if let Some(other) = switch(mem.as_ref()) {
                     emit(Event::Log(tf("game_process", &[&other.pid()])));
                     mem = other;
+                    if !write_open {
+                        mem.close_write();
+                    }
                 }
             }
             // the client builds its key store at the login, and the world server waits 6000 ms after the login
@@ -1071,6 +1088,25 @@ impl Patcher {
                     return;
                 }
                 std::thread::sleep(login_pause(started));
+                continue;
+            }
+            // after the first verified patch the write window is closed and the write handle is gone: a store the
+            // client builds at a later address is read and named, never written. It goes into `stores` so the loop
+            // watches it at the store rate instead of scanning the whole process for the rest of the session
+            if !write_open {
+                for f in &found {
+                    if said_late.insert(f.array) {
+                        emit(Event::Log(tf("key_store_late", &[&f.whereabouts()])));
+                        crate::config::log_line(format!(
+                            "patcher: write window closed, store {} left unwritten",
+                            f.whereabouts()
+                        ));
+                    }
+                    if !stores.contains(&f.array) {
+                        stores.push(f.array);
+                    }
+                }
+                std::thread::sleep(SCAN_PAUSE);
                 continue;
             }
             // the client is stopped only for the write and started again right after it (see `SuspendGuard`), so a
@@ -1195,6 +1231,16 @@ impl Patcher {
             // the client kept with Blizzard's key, must not be reported as patched
             if report.complete() {
                 emit(Event::Ready);
+                // the login window ends here: the key is in place and verified, so the right to write is given up
+                // before the client reaches the realm. `close_write` shuts the `PROCESS_VM_WRITE` handle
+                if write_open {
+                    write_open = false;
+                    mem.close_write();
+                    crate::config::log_line(format!(
+                        "patcher: write window closed after the first patch, write handle released (test build {BUILD_TAG})"
+                    ));
+                    emit(Event::Log(t("key_write_closed").into()));
+                }
             }
             stores = report.patched;
         }

@@ -151,6 +151,23 @@ impl Memory for ProcessMemory {
         }
     }
 
+    /// The login window is over: the handle that carries `PROCESS_VM_WRITE` is closed here, and a read-only handle
+    /// takes its place, so the watcher can still read the client and see it close. From here on no write can reach the
+    /// running client, not even by mistake.
+    fn close_write(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+        let access = PROCESS_VM_READ | PROCESS_QUERY_INFORMATION;
+        self.handle = match unsafe { OpenProcess(access, false, self.pid) } {
+            Ok(handle) => handle,
+            Err(_) => {
+                crate::config::log_line("patcher: read-only handle refused, the watcher stops".to_string());
+                HANDLE(std::ptr::null_mut())
+            }
+        };
+    }
+
     fn alive(&self) -> bool {
         let mut code = 0u32;
         unsafe { GetExitCodeProcess(self.handle, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32 }

@@ -104,6 +104,8 @@ a:hover { text-decoration: underline; }
 /* a published launcher release: gold banner, below the PC setup notice when both are shown */
 .banner.update { background: linear-gradient(90deg, rgba(96, 66, 14, 0.94), rgba(152, 110, 26, 0.9)); border-color: rgba(241, 196, 91, 0.35); }
 .banner.pushed { top: 158px; }
+/* the update banner below both the cache offer and the PC setup notice */
+.banner.pushed2 { top: 244px; }
 .banner .row { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; }
 
 /* ------------------------------------------------------------------ stage */

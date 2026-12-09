@@ -52,6 +52,8 @@ function setLanguage(setting) {
 async function refresh() {
   state = await invoke('get_state');
   setLanguage(state.settings.language);
+  // after setLanguage: the cache text carries the count, so it is written in the player's language
+  renderCacheOffer();
   $('realm-field').textContent = t('realm', { name: state.settings.server.name || 'Legacy of Azeroth' });
   $('version').textContent = `v${state.version} · ${{ windows: 'Windows', macos: 'macOS', linux: 'Linux' }[state.platform]}`;
   $('signup').hidden = !state.settings.server.website;
@@ -467,8 +469,14 @@ async function refreshNews() {
 // asked once per start; the banner updates in place, the download page is the fallback
 let updateUrl = '';
 
+// The banners are fixed at the same place: each one below every banner that is shown above it (cache offer, PC
+// setup, then the update notice).
 function layoutUpdateNotice() {
-  $('update-notice').classList.toggle('pushed', !$('setup-notice').hidden);
+  const cache = !$('cache-notice').hidden;
+  const setup = !$('setup-notice').hidden;
+  $('setup-notice').classList.toggle('pushed', cache);
+  $('update-notice').classList.toggle('pushed', cache || setup);
+  $('update-notice').classList.toggle('pushed2', cache && setup);
 }
 
 async function checkUpdate() {
@@ -504,6 +512,44 @@ $('update-download').addEventListener('click', async (ev) => {
 });
 
 $('update-dismiss').addEventListener('click', () => ($('update-notice').hidden = true));
+
+// ------------------------------------------------------------------------------------------------ client cache
+// The client's Cache folder is offered once: this side only deletes it after the player confirmed in the dialog,
+// and the Rust side remembers that confirmation per client folder (see config::clear_cache_once). "Later" writes
+// nothing, so the offer is back on the next start.
+let cacheDismissed = false;
+function renderCacheOffer() {
+  const offer = state && state.cacheOffer;
+  $('cache-notice').hidden = !offer || cacheDismissed;
+  if (offer) $('cache-detail').textContent = t('cacheText', { entries: offer.entries });
+  layoutUpdateNotice();
+}
+
+$('cache-later').addEventListener('click', () => {
+  cacheDismissed = true;
+  $('cache-notice').hidden = true;
+  layoutUpdateNotice();
+});
+
+$('cache-clear').addEventListener('click', async () => {
+  const btn = $('cache-clear');
+  try {
+    const confirmed = await window.__TAURI__.dialog.confirm(t('cacheConfirm'), {
+      title: t('cacheTitle'),
+      kind: 'warning',
+    });
+    if (!confirmed) return;
+    btn.disabled = true;
+    const entries = await invoke('clear_client_cache');
+    $('cache-notice').hidden = true;
+    layoutUpdateNotice();
+    if (entries) toast(t('cacheCleared', { entries }));
+  } catch (e) {
+    toast(t('cacheFailed', { e }));
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 // ------------------------------------------------------------------------------------------------ start
 (async () => {

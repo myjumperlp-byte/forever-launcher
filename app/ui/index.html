@@ -37,6 +37,18 @@
     </div>
   </header>
 
+  <!-- the client's Cache folder: offered once, deleted only after the player confirms -->
+  <div class="banner" id="cache-notice" hidden>
+    <div>
+      <strong data-i18n="cacheTitle">Client cache</strong>
+      <p id="cache-detail"></p>
+    </div>
+    <div class="row">
+      <button class="btn light small" id="cache-clear" data-i18n="cacheClear">Clear cache</button>
+      <button class="btn light small" id="cache-later" data-i18n="cacheLater">Later</button>
+    </div>
+  </div>
+
   <!-- PC preparation needed (hosts / certificate) -->
   <div class="banner" id="setup-notice" hidden>
     <div>

@@ -68,7 +68,7 @@ pub fn write_wtf(settings: &Settings) -> Result<(), String> {
 ///
 /// Every start clears that flag (Windows attribute, Unix mode) down to the character folders and returns how many
 /// entries had to be changed, for `launcher.log`.
-fn make_writable(dir: &Path) -> usize {
+pub(crate) fn make_writable(dir: &Path) -> usize {
     let mut changed = 0;
     let mut stack = vec![dir.to_path_buf()];
     // WTF/Account/<account>/<realm>/<character> is the deepest place a setting can sit

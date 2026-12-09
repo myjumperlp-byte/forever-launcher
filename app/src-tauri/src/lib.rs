@@ -57,6 +57,8 @@ struct Snapshot {
     playing: bool,
     /// The client build and the one the realm runs, when they differ: shown above the Play button, not enforced.
     build_mismatch: Option<BuildMismatch>,
+    /// The client's Cache folder, offered once for clearing (the player confirms first, see `clear_client_cache`).
+    cache_offer: Option<config::CacheOffer>,
 }
 
 #[derive(Clone, Serialize)]
@@ -117,6 +119,7 @@ fn get_state(state: State<AppState>) -> Snapshot {
         build_mismatch: settings
             .client_build_mismatch(&realm::accepted())
             .map(|(installed, expected)| BuildMismatch { installed, expected }),
+        cache_offer: config::cache_offer(&settings),
         settings,
     }
 }
@@ -134,6 +137,29 @@ fn save_settings(state: State<AppState>, settings: Settings) -> Result<(), Strin
     settings.save().map_err(|e| e.to_string())?;
     *state.settings.lock().unwrap() = settings;
     Ok(())
+}
+
+/// Clears the client's `Cache` folder - only after the player confirmed it in the UI, and only once per client
+/// folder (see `config::clear_cache_once`). Never called at start: a clear at every start would cost the player the
+/// client's indexed data each time.
+#[tauri::command]
+fn clear_client_cache(state: State<AppState>) -> Result<Option<usize>, String> {
+    let settings = state.settings.lock().unwrap().clone();
+    match config::clear_cache_once(&settings) {
+        Ok(Some(entries)) => {
+            log_line(format!("cache: cleared ({entries} entries)"));
+            Ok(Some(entries))
+        }
+        Ok(None) => {
+            log_line("cache: already cleared for this folder");
+            Ok(None)
+        }
+        Err(e) => {
+            // a failure here is a warning for the player, never a reason a start would not happen
+            log_line(format!("cache: not cleared ({e})"));
+            Err(e)
+        }
+    }
 }
 
 /// Language of the messages sent by the Rust side (the UI resolves "system language" itself).
@@ -498,10 +524,15 @@ fn wait_for_client(child_pid: u32) -> Option<patcher::ProcessMemory> {
     None
 }
 
+/// This build is the code of launcher 1.4.2 plus the client cache offer. The version number is 1.4.13 so a 1.4.2
+/// build is not offered the published 1.4.12 update; the tag is what `launcher.log` can be sorted by.
+const BUILD_TAG: &str = "1.4.2-code+cache";
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // before the window: a downloaded update is swapped in and the new build takes over
     update::apply_pending();
+    log_line(format!("test build {BUILD_TAG}: launcher 1.4.2 code, client cache offer on"));
     // a new login epoch drops the saved token once: the player types the password, which is what makes the server
     // store the 64-byte Battle.net key again
     let forced_login = config::enforce_auth_epoch();
@@ -515,7 +546,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_state, save_settings, set_language, detect_locale, resolve_game_dir, login, logout, server_status, news, checks, repair, play,
-            check_update, install_update, relaunch, check_client, cleanup_wine, reset_prefix
+            check_update, install_update, relaunch, check_client, cleanup_wine, reset_prefix, clear_client_cache
         ])
         .build(tauri::generate_context!())
         .expect("error while running Forever Launcher");

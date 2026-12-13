@@ -524,15 +524,15 @@ fn wait_for_client(child_pid: u32) -> Option<patcher::ProcessMemory> {
     None
 }
 
-/// This build is the code of launcher 1.4.2 plus the client cache offer. The version number is 1.4.13 so a 1.4.2
-/// build is not offered the published 1.4.12 update; the tag is what `launcher.log` can be sorted by.
-const BUILD_TAG: &str = "1.4.2-code+cache";
+/// 1.4.13 is the code of launcher 1.4.2 plus the client cache offer: the key patcher of that version, which never
+/// stops the client. The tag is what `launcher.log` can be sorted by.
+const BUILD_TAG: &str = "1.4.13";
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // before the window: a downloaded update is swapped in and the new build takes over
     update::apply_pending();
-    log_line(format!("test build {BUILD_TAG}: launcher 1.4.2 code, client cache offer on"));
+    log_line(format!("launcher {BUILD_TAG}: code of 1.4.2, client cache offer"));
     // a new login epoch drops the saved token once: the player types the password, which is what makes the server
     // store the 64-byte Battle.net key again
     let forced_login = config::enforce_auth_epoch();
